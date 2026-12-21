@@ -339,6 +339,8 @@ async function initWebGPU() {
     log(t('WebGPU unavailable: {message}', { message: e.message }))
     const detail = $('#unsupported-detail')
     if (detail && e?.message) detail.textContent = e.message
+    const guide = $('#linux-guide')
+    if (guide) guide.hidden = !/swiftshader/i.test(String(e?.message || ''))
     console.error('WebGPU unavailable:', e)
     state.adapter = 'Not supported'
     renderMetrics()
@@ -759,6 +761,23 @@ for (const btn of document.querySelectorAll('[data-theme-choice]')) {
 $('#btn-start').addEventListener('click', startPreview)
 $('#btn-pause').addEventListener('click', pausePreview)
 $('#btn-reset').addEventListener('click', resetAll)
+$('#copy-linux-cmd')?.addEventListener('click', async () => {
+  const btn = $('#copy-linux-cmd')
+  const code = $('#linux-cmd')?.textContent?.trim() || ''
+  let copied = false
+  try { await navigator.clipboard.writeText(code); copied = true } catch {}
+  if (!copied && code) {
+    const range = document.createRange()
+    const node = $('#linux-cmd')
+    if (node) { range.selectNodeContents(node); const sel = getSelection(); sel?.removeAllRanges(); sel?.addRange(range) }
+    try { copied = document.execCommand('copy') } catch {}
+  }
+  if (btn) {
+    const previous = btn.textContent
+    btn.textContent = t(copied ? 'Copied' : 'Copy command')
+    setTimeout(() => { btn.textContent = previous || t('Copy command') }, 1600)
+  }
+})
 window.addEventListener('resize', renderChart)
 if ('ResizeObserver' in window) new ResizeObserver(renderChart).observe($('#loss-chart'))
 initTheme()

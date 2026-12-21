@@ -137,6 +137,12 @@
 .tr-vram{margin-top:14px;padding-top:16px;border-top:1px solid var(--rule)}
 .tr-vram .tr-row-label{font-size:13px}
 
+.tr-linux-guide{margin:16px 0 20px;padding:14px 16px;border:1px solid var(--rule);border-radius:8px;background:var(--wash)}
+.tr-linux-guide[hidden]{display:none}
+.tr-linux-guide p{margin:0 0 8px}
+.tr-cmd{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.tr-cmd code{flex:1 1 320px;padding:9px 11px;border:1px solid var(--rule);border-radius:6px;background:var(--paper);color:var(--ink);font:12px/1.5 var(--mono);word-break:break-all}
+
 .tr-log{list-style:none;margin:0;padding:0;display:grid;gap:10px}
 .tr-log li{display:grid;grid-template-columns:62px minmax(0,1fr);gap:10px;font-size:14px;line-height:1.4}
 .tr-log time{color:var(--soft);font-family:var(--mono);font-size:12px}

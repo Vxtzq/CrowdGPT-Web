@@ -249,8 +249,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         log: 'WebGPU training started.',
       })
       if (!tokenizer && window.CrowdGPTWebGPUTokenizer) {
-        try { tokenizer = await window.CrowdGPTWebGPUTokenizer.load() }
-        catch (e) { console.warn('Tokenizer unavailable:', e) }
+        window.CrowdGPTWebGPUTokenizer.load()
+          .then(tok => { tokenizer = tok })
+          .catch(e => console.warn('Tokenizer unavailable:', e))
       }
       if (ticker) clearInterval(ticker)
       ticker = setInterval(() => {

@@ -36,7 +36,6 @@ let liveController = null
 let pendingStart = false
 let webgpuFailed = false
 let lossNoteState = { key: 'Live curve during training', vars: null }
-const STATUS_KEYS = { idle: 'Idle', running: 'Training', paused: 'Paused', done: 'Complete' }
 const DEVICE_STATE_KEYS = { idle: 'Waiting', running: 'Running', paused: 'Paused', done: 'Done' }
 const TASK_TITLE_KEYS = {
   idle: 'Ready when you are',
@@ -89,8 +88,6 @@ function log(message) {
 }
 function setStatus(status) {
   state.status = status
-  $('#status-pill').dataset.state = status
-  $('#status-text').textContent = t(STATUS_KEYS[status] || status)
   $('#run-title').textContent = t(TASK_TITLE_KEYS[status] || status)
   $('.tr-backend-note').dataset.state = status
   const start = $('#btn-start')

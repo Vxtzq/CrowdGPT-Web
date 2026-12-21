@@ -148,6 +148,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       elapsed: state.elapsed,
       tps,
       loss,
+      tokens: state.tokensProcessed,
       predictions,
       prompt,
       vram: Number(gpu.vramUsedGb || 0),

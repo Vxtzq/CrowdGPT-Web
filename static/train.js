@@ -20,7 +20,7 @@ const state = {
   loss: null,
   vram: 0,
   vramTotal: 12,
-  temp: null,
+  tokens: 0,
   precision: 'fp32',
   predictions: candidates,
   prompt: '',
@@ -110,6 +110,13 @@ function setStatus(status) {
     reset.disabled = false
   }
 }
+function fmtCount(n) {
+  n = Number(n) || 0
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`
+  return String(Math.round(n))
+}
 function renderMetrics() {
   const pct = state.totalSteps ? Math.min(100, Math.round(100 * state.step / state.totalSteps)) : 0
   $('#progress-number').textContent = `${pct}%`
@@ -122,7 +129,8 @@ function renderMetrics() {
   $('#metric-loss').textContent = state.loss == null ? '–' : state.loss.toFixed(3)
   $('#metric-vram').textContent = state.vram.toFixed(1)
   $('#metric-vram').title = t('WebGPU buffers currently allocated by the trainer')
-  $('#metric-temp').textContent = state.temp == null ? '–' : Math.round(state.temp)
+  $('#metric-tokens').textContent = fmtCount(state.tokens)
+  $('#metric-tokens').title = `${Math.round(state.tokens).toLocaleString('en-US')} tokens`
   const total = Number(state.vramTotal) > 0 ? Number(state.vramTotal) : 0
   $('#vram-label').textContent = total
     ? t('{used} / {total} GB', { used: state.vram.toFixed(1), total: total.toFixed(1) })
@@ -224,7 +232,7 @@ function resetPreview() {
   state.loss = null
   state.vram = gpu ? Number(gpu.vramUsedGb || 0) : 0
   state.vramTotal = 12
-  state.temp = null
+  state.tokens = 0
   state.precision = 'fp32'
   state.sim = false
   state.seed = 1
@@ -249,7 +257,7 @@ function tick() {
   state.loss = base + (nextRand() - 0.5) * 0.14
   state.tps = 1840 + Math.sin(state.step / 7) * 55 + nextRand() * 25
   state.vram = 4.2 + 1.3 * Math.min(1, state.step / 24) + Math.sin(state.step / 9) * 0.08
-  state.temp = 49 + 7 * Math.min(1, state.step / 24) + Math.sin(state.step / 8) * 1.4
+  state.tokens = state.step * 4096
   state.points.push({ step: state.step, loss: state.loss })
   state.predictions = candidates.map((c, i) => ({
     word: c.word,
@@ -800,7 +808,7 @@ window.CrowdGPTBrowserTrainer = {
     renderMetrics()
   },
   update(snapshot = {}) {
-    const fields = ['status', 'step', 'totalSteps', 'elapsed', 'tps', 'loss', 'vram', 'vramTotal', 'temp', 'precision', 'predictions', 'prompt', 'adapter', 'backendName']
+    const fields = ['status', 'step', 'totalSteps', 'elapsed', 'tps', 'loss', 'vram', 'vramTotal', 'tokens', 'precision', 'predictions', 'prompt', 'adapter', 'backendName']
     for (const k of fields) {
       if (snapshot[k] === undefined) continue
       if (k === 'predictions') state.predictions = snapshot[k]

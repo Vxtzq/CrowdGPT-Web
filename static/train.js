@@ -327,13 +327,19 @@ function resetAll() {
   if (wasActive) log(t('Preview reset.'))
 }
 
+function isLinuxDesktop() {
+  const ua = navigator.userAgent || ''
+  const platform = navigator.userAgentData?.platform || navigator.platform || ''
+  return (/linux/i.test(platform) || /X11; Linux/i.test(ua)) && !/android|cros/i.test(ua)
+}
 function showUnsupported(software = false) {
   webgpuFailed = true
   const generic = $('#webgpu-unsupported')
   const setup = $('#linux-setup')
   if (!generic && !setup) return
-  if (generic) generic.hidden = software
-  if (setup) setup.hidden = !software
+  const linuxSetup = Boolean(software && isLinuxDesktop())
+  if (generic) generic.hidden = linuxSetup
+  if (setup) setup.hidden = !linuxSetup
   const login = $('#login-view')
   if (login) login.hidden = true
   const trainer = $('#trainer')
@@ -369,7 +375,7 @@ async function initWebGPU() {
     const software = /swiftshader/i.test(String(e?.message || ''))
     log(t('WebGPU unavailable: {message}', { message: e.message }))
     const detail = $('#unsupported-detail')
-    if (!software && detail && e?.message) detail.textContent = e.message
+    if (detail && e?.message && !(software && isLinuxDesktop())) detail.textContent = e.message
     console.error('WebGPU unavailable:', e)
     state.adapter = 'Not supported'
     renderMetrics()

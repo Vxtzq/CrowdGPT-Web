@@ -54,10 +54,18 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     }
   }
   const yieldUi = () => new Promise(resolve => {
-    if (typeof requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
-      requestAnimationFrame(() => resolve())
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    const timer = setTimeout(finish, 50)
+    if (typeof requestAnimationFrame === 'function' && document.visibilityState === 'visible') {
+      requestAnimationFrame(() => { clearTimeout(timer); finish() })
     } else {
-      setTimeout(resolve, 0)
+      clearTimeout(timer)
+      setTimeout(finish, 0)
     }
   })
 
@@ -101,6 +109,12 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     const opt = await ensureOptimizer()
     const t0 = performance.now()
     stepStartedAt = t0
+    if (state.step === 0) {
+      const started = window.CrowdGPTI18N
+        ? window.CrowdGPTI18N.t('Training step {n} started ({tokens} tokens).', { n: 1, tokens })
+        : `Training step 1 started (${tokens} tokens).`
+      window.CrowdGPTBrowserTrainer?.update({ log: started })
+    }
     const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
       config, batch: currentBatch, seq: currentSeq, inputIds, targets,
       returnCache: true, yield: yieldUi, capturePredictions: true, chunkBytes,

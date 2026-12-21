@@ -141,6 +141,7 @@
 .tr-setup-card{max-width:860px;width:100%;text-align:left;padding:clamp(26px,3vw,40px);border-radius:10px}
 .tr-setup-card .tr-kicker{color:var(--soft);margin-bottom:10px}
 .tr-setup-card h1{font-size:clamp(30px,3vw,42px);line-height:1.15;margin:0 0 14px;text-align:left}
+.tr-setup-oh{margin:0 0 14px;padding:10px 14px;border-inline-start:3px solid var(--yellow);border-radius:4px;background:var(--wash);font-size:16px;font-weight:600;line-height:1.4;color:var(--ink)}
 .tr-setup-lead{max-width:46em;margin:0;font-size:17px;line-height:1.55;color:var(--soft)}
 .tr-steps{list-style:none;counter-reset:step;margin:26px 0;padding:0}
 .tr-steps li{counter-increment:step;position:relative;padding:0 0 18px 52px;color:var(--ink);font-size:17px;line-height:1.55}

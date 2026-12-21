@@ -2,6 +2,11 @@
    window.CrowdGPTBrowserTrainer.attachBackend(backend) and update(snapshot). */
 {
 const $ = (s, r = document) => r.querySelector(s)
+const t = (key, vars) => {
+  const translated = window.CrowdGPTI18N?.t(key, vars)
+  if (translated !== undefined) return translated
+  return String(key).replace(/\{(\w+)\}/g, (_, k) => vars && vars[k] !== undefined ? vars[k] : `{${k}}`)
+}
 const NS = 'http://www.w3.org/2000/svg'
 const TOTAL_STEPS = 120
 const candidates = []
@@ -29,8 +34,21 @@ let backend = null
 let gpu = null
 let liveController = null
 let pendingStart = false
-const statusText = { idle: 'Idle', running: 'Training', paused: 'Paused', done: 'Complete' }
-const deviceStateText = { idle: 'Waiting', running: 'Running', paused: 'Paused', done: 'Done' }
+let webgpuFailed = false
+let lossNoteState = { key: 'Live curve during training', vars: null }
+const STATUS_KEYS = { idle: 'Idle', running: 'Training', paused: 'Paused', done: 'Complete' }
+const DEVICE_STATE_KEYS = { idle: 'Waiting', running: 'Running', paused: 'Paused', done: 'Done' }
+const TASK_TITLE_KEYS = {
+  idle: 'Ready when you are',
+  running: 'Training in progress',
+  paused: 'Training paused',
+  done: 'Task complete',
+}
+function setLossNote(key, vars = null) {
+  lossNoteState = { key, vars }
+  const el = $('#loss-note')
+  if (el) el.textContent = t(key, vars)
+}
 
 function fmtTime(seconds) {
   const s = Math.max(0, Math.floor(seconds))
@@ -40,20 +58,20 @@ function clock() {
   return new Date().toTimeString().slice(0, 8)
 }
 function errorText(e) {
-  if (!e) return 'Unknown error'
+  if (!e) return t('Unknown error')
   if (typeof e === 'string') return e
   return e.detail || e.message || String(e)
 }
 window.addEventListener('error', ev => {
-  if (ev?.message) log(`Error: ${ev.message}`)
+  if (ev?.message) log(t('Error: {message}', { message: ev.message }))
 })
 window.addEventListener('unhandledrejection', ev => {
   const e = ev?.reason
   if (e?.name === 'AbortError') return
-  log(`Error: ${errorText(e)}`)
+  log(t('Error: {message}', { message: errorText(e) }))
 })
 window.addEventListener('crowdgpt-gpu-lost', ev => {
-  log(`GPU device lost: ${ev?.detail?.message || 'unknown reason'}`)
+  log(t('GPU device lost: {reason}', { reason: ev?.detail?.message || t('unknown reason') }))
   window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
 })
 function log(message) {
@@ -72,32 +90,27 @@ function log(message) {
 function setStatus(status) {
   state.status = status
   $('#status-pill').dataset.state = status
-  $('#status-text').textContent = statusText[status] || status
-  $('#run-title').textContent = {
-    idle: 'Ready when you are',
-    running: 'Training in progress',
-    paused: 'Training paused',
-    done: 'Task complete',
-  }[status]
+  $('#status-text').textContent = t(STATUS_KEYS[status] || status)
+  $('#run-title').textContent = t(TASK_TITLE_KEYS[status] || status)
   $('.tr-backend-note').dataset.state = status
   const start = $('#btn-start')
   const pause = $('#btn-pause')
   const reset = $('#btn-reset')
   if (status === 'idle') {
-    start.disabled = false; start.textContent = 'Start training'
-    pause.disabled = true; pause.textContent = 'Pause'
+    start.disabled = false; start.textContent = t('Start training')
+    pause.disabled = true; pause.textContent = t('Pause')
     reset.disabled = true
   } else if (status === 'running') {
-    start.disabled = true; start.textContent = 'Running…'
-    pause.disabled = false; pause.textContent = 'Pause'
+    start.disabled = true; start.textContent = t('Running…')
+    pause.disabled = false; pause.textContent = t('Pause')
     reset.disabled = false
   } else if (status === 'paused') {
-    start.disabled = true; start.textContent = 'Running…'
-    pause.disabled = false; pause.textContent = 'Resume'
+    start.disabled = true; start.textContent = t('Running…')
+    pause.disabled = false; pause.textContent = t('Resume')
     reset.disabled = false
   } else {
-    start.disabled = false; start.textContent = 'Run again'
-    pause.disabled = true; pause.textContent = 'Pause'
+    start.disabled = false; start.textContent = t('Run again')
+    pause.disabled = true; pause.textContent = t('Pause')
     reset.disabled = false
   }
 }
@@ -105,22 +118,31 @@ function renderMetrics() {
   const pct = state.totalSteps ? Math.min(100, Math.round(100 * state.step / state.totalSteps)) : 0
   $('#progress-number').textContent = `${pct}%`
   $('#progress-fill').style.width = `${pct}%`
-  $('#progress-step').textContent = `Step ${state.step} of ${state.totalSteps}`
-  $('#progress-time').textContent = state.status === 'running' ? `About ${fmtTime(Math.max(0, (state.totalSteps - state.step) * 0.3))} left` : state.status === 'paused' ? 'Paused' : state.status === 'done' ? 'Task finished' : 'No task running'
+  $('#progress-step').textContent = t('Step {n} of {total}', { n: state.step, total: state.totalSteps })
+  $('#progress-time').textContent = state.status === 'running'
+    ? t('About {time} left', { time: fmtTime(Math.max(0, (state.totalSteps - state.step) * 0.3)) })
+    : state.status === 'paused' ? t('Paused') : state.status === 'done' ? t('Task finished') : t('No task running')
   $('#metric-tps').textContent = state.tps ? Math.round(state.tps).toLocaleString('en-US') : '0'
   $('#metric-loss').textContent = state.loss == null ? '–' : state.loss.toFixed(3)
   $('#metric-vram').textContent = state.vram.toFixed(1)
-  $('#metric-vram').title = 'WebGPU buffers currently allocated by the trainer'
+  $('#metric-vram').title = t('WebGPU buffers currently allocated by the trainer')
   $('#metric-temp').textContent = state.temp == null ? '–' : Math.round(state.temp)
   const total = Number(state.vramTotal) > 0 ? Number(state.vramTotal) : 0
-  $('#vram-label').textContent = total ? `${state.vram.toFixed(1)} / ${total.toFixed(1)} GB` : `${state.vram.toFixed(1)} GB used`
+  $('#vram-label').textContent = total
+    ? t('{used} / {total} GB', { used: state.vram.toFixed(1), total: total.toFixed(1) })
+    : t('{used} GB used', { used: state.vram.toFixed(1) })
   $('#vram-track').hidden = !total
   $('#vram-fill').style.width = total ? `${Math.min(100, state.vram / total * 100)}%` : '0%'
   $('#device-precision').textContent = state.precision || 'fp32'
   $('#device-uptime').textContent = fmtTime(state.elapsed)
-  $('#device-state').textContent = deviceStateText[state.status] || 'Waiting'
-  $('#device-adapter').textContent = state.adapter
-  $('#backend-summary').textContent = state.status === 'running' ? 'Task running' : state.status === 'paused' ? 'Task paused' : state.status === 'done' ? 'Task complete' : gpu ? `WebGPU ready (${gpu.precision})` : backend ? 'Backend connected' : 'Not connected yet'
+  $('#device-state').textContent = t(DEVICE_STATE_KEYS[state.status] || 'Waiting')
+  $('#device-adapter').textContent = state.adapter === 'Not connected' ? t('Not connected')
+    : state.adapter === 'Not supported' ? t('Not supported') : state.adapter
+  $('#backend-summary').textContent = state.status === 'running' ? t('Task running')
+    : state.status === 'paused' ? t('Task paused')
+      : state.status === 'done' ? t('Task complete')
+        : gpu ? t('WebGPU ready ({precision})', { precision: gpu.precision })
+          : backend ? t('Backend connected') : t('Not connected yet')
 }
 function renderPredictions() {
   const started = state.status !== 'idle'
@@ -181,7 +203,7 @@ function renderChart() {
   add('line', { x1: left, y1: top, x2: left, y2: h - bottom, class: 'tr-axis-line' })
   add('line', { x1: left, y1: h - bottom, x2: w - right, y2: h - bottom, class: 'tr-axis-line' })
   add('text', { x: left, y: h - 7 }, '0')
-  add('text', { x: w - right, y: h - 7, 'text-anchor': 'end' }, `step ${state.totalSteps}`)
+  add('text', { x: w - right, y: h - 7, 'text-anchor': 'end' }, t('step {n}', { n: state.totalSteps }))
   if (pts.length) {
     const d = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.loss).toFixed(1)}`).join(' ')
     add('path', { d, class: 'tr-loss-line' })
@@ -215,7 +237,7 @@ function resetPreview() {
   state.adapter = gpu ? gpu.name : 'Not connected'
   state.vramTotal = gpu ? (gpu.vramTotal || 12) : 12
   setStatus('idle')
-  $('#loss-note').textContent = 'Live curve during training'
+  setLossNote('Live curve during training')
   render()
 }
 function nextRand() {
@@ -226,8 +248,8 @@ function tick() {
   if (state.status !== 'running') return
   state.step = Math.min(state.totalSteps, state.step + 2)
   state.elapsed += 0.6
-  const t = state.step / state.totalSteps
-  const base = 2.65 + 2.65 * Math.exp(-3.8 * t)
+  const progress = state.step / state.totalSteps
+  const base = 2.65 + 2.65 * Math.exp(-3.8 * progress)
   state.loss = base + (nextRand() - 0.5) * 0.14
   state.tps = 1840 + Math.sin(state.step / 7) * 55 + nextRand() * 25
   state.vram = 4.2 + 1.3 * Math.min(1, state.step / 24) + Math.sin(state.step / 9) * 0.08
@@ -243,8 +265,8 @@ function tick() {
     state.elapsed = state.totalSteps * 0.3
     state.sim = false
     setStatus('done')
-    $('#loss-note').textContent = `Final loss ${state.loss.toFixed(3)}`
-    log('Preview task finished.')
+    setLossNote('Final loss {loss}', { loss: state.loss.toFixed(3) })
+    log(t('Preview task finished.'))
   }
   renderMetrics()
   renderPredictions()
@@ -261,14 +283,14 @@ function pausePreview() {
   if (state.status !== 'running') return
   clearTimer()
   setStatus('paused')
-  log('Preview paused.')
+  log(t('Preview paused.'))
   render()
 }
 function resumePreview() {
   if (backend && typeof backend.resume === 'function') return backend.resume()
   if (state.status !== 'paused') return
   setStatus('running')
-  log('Preview resumed.')
+  log(t('Preview resumed.'))
   render()
   state.timer = setInterval(tick, 600)
 }
@@ -278,39 +300,44 @@ function resetAll() {
   resetDataCard()
   const wasActive = state.status !== 'idle'
   resetPreview()
-  if (wasActive) log('Preview reset.')
+  if (wasActive) log(t('Preview reset.'))
 }
 
 function showUnsupported() {
+  webgpuFailed = true
   const section = $('#webgpu-unsupported')
   if (!section) return
   section.hidden = false
-  for (const sel of ['.tr-intro', '.tr-auth', '.tr-grid', '.tr-foot']) {
+  const login = $('#login-view')
+  if (login) login.hidden = true
+  const trainer = $('#trainer')
+  if (trainer) trainer.hidden = false
+  for (const sel of ['.tr-intro', '.tr-grid', '.tr-foot']) {
     const el = $(sel); if (el) el.hidden = true
   }
 }
 async function ensureGpu() {
   if (gpu && gpu.kernels) return gpu
-  if (!window.CrowdGPTWebGPU) throw new Error('WebGPU backend script missing.')
-  if (!window.CrowdGPTWebGPUKernels) throw new Error('WebGPU kernels script missing.')
+  if (!window.CrowdGPTWebGPU) throw new Error(t('WebGPU backend script missing.'))
+  if (!window.CrowdGPTWebGPUKernels) throw new Error(t('WebGPU kernels script missing.'))
   gpu = await window.CrowdGPTWebGPU.init()
   const kernels = await window.CrowdGPTWebGPUKernels.create(gpu)
   const test = await kernels.selfTest()
   const required = ['matmul', 'matmulBf16', 'layernorm', 'softmax', 'silu', 'scale', 'add', 'mul', 'adamw']
   const failed = required.filter(name => !test[name])
-  if (failed.length) throw new Error(`WebGPU kernel self-test failed: ${failed.join(', ')}`)
+  if (failed.length) throw new Error(t('WebGPU kernel self-test failed: {names}', { names: failed.join(', ') }))
   gpu.kernels = kernels
   state.adapter = gpu.name
   state.precision = 'fp32'
   state.vramTotal = gpu.vramTotal || 12
-  log(`WebGPU ready: ${gpu.name} (fp32 kernels ok)`)
+  log(t('WebGPU ready: {name} (fp32 kernels ok)', { name: gpu.name }))
   renderMetrics()
   return gpu
 }
 async function initWebGPU() {
   try { await ensureGpu() }
   catch (e) {
-    log(`WebGPU unavailable: ${e.message}`)
+    log(t('WebGPU unavailable: {message}', { message: e.message }))
     const detail = $('#unsupported-detail')
     if (detail && e?.message) detail.textContent = e.message
     console.error('WebGPU unavailable:', e)
@@ -320,189 +347,264 @@ async function initWebGPU() {
   }
 }
 
-function setDataState(text) { $('#data-state').textContent = text }
+let dataStateKey = 'Idle'
+let dataProgressKey = 'Download'
+function setDataState(key) {
+  dataStateKey = key
+  const el = $('#data-state')
+  if (el) el.textContent = t(key)
+}
 function setDataProgress(label, loaded, total) {
+  dataProgressKey = label || 'Download'
   const pct = total > 0 ? Math.min(100, Math.round(100 * loaded / total)) : 0
-  $('#data-progress-label').textContent = label
+  $('#data-progress-label').textContent = t(dataProgressKey)
   $('#data-progress-pct').textContent = `${pct}%`
   $('#data-progress-fill').style.width = `${pct}%`
 }
 function resetDataCard() {
   setDataState('Idle')
-  $('#data-pool').textContent = 'Not connected'
-  $('#data-task').textContent = 'None'
-  $('#data-dataset').textContent = 'Not loaded'
-  $('#data-weights').textContent = 'Not loaded'
+  $('#data-pool').textContent = t('Not connected')
+  $('#data-task').textContent = t('None')
+  $('#data-dataset').textContent = t('Not loaded')
+  $('#data-weights').textContent = t('Not loaded')
   setDataProgress('Download', 0, 0)
 }
-let authMode = 'signin'
+let signedInName = ''
+let accountNote = ''
+let anonymousMode = false
+function hasStoredToken() {
+  try { return Boolean(localStorage.getItem('crowdgpt_token') || sessionStorage.getItem('crowdgpt_token')) } catch { return false }
+}
+function clearStoredToken() {
+  try { localStorage.removeItem('crowdgpt_token'); sessionStorage.removeItem('crowdgpt_token') } catch {}
+}
+function savedServerUrl() {
+  try { return localStorage.getItem('crowdgpt_server') || 'https://server.crowdgpt.net' } catch { return 'https://server.crowdgpt.net' }
+}
+function saveServerUrl(value) {
+  const server = String(value || '').trim().replace(/\/+$/, '') || 'https://server.crowdgpt.net'
+  try { localStorage.setItem('crowdgpt_server', server) } catch {}
+  return server
+}
 function setAccount(name, note = '') {
+  signedInName = name || ''
+  accountNote = note || ''
   const el = $('#data-account')
-  if (el) el.textContent = name ? (note ? `${name} - ${note}` : name) : 'Not signed in'
-  const sw = $('#btn-signin')
-  if (sw) sw.hidden = !name
-  const card = $('#auth-card')
-  if (card) card.hidden = !!name
-}
-function setAuthMode(mode) {
-  authMode = mode === 'register' ? 'register' : 'signin'
-  const reg = authMode === 'register'
-  for (const btn of document.querySelectorAll('[data-auth-mode]')) {
-    btn.setAttribute('aria-pressed', String(btn.dataset.authMode === authMode))
+  if (el) {
+    el.textContent = signedInName
+      ? (accountNote ? `${signedInName} - ${accountNote}` : signedInName)
+      : (anonymousMode ? t('Anonymous') : t('Not signed in'))
   }
-  const emailRow = $('#signin-email-row')
-  const email = $('#signin-email')
-  if (emailRow) emailRow.hidden = !reg
-  if (email) email.required = reg
-  const title = $('#auth-title')
-  const lead = $('#auth-lead')
-  const submit = $('#signin-submit')
-  const pass = $('#signin-pass')
-  if (title) title.textContent = reg ? 'Create an account' : 'Sign in to train solo'
-  if (lead) lead.textContent = reg
-    ? 'New accounts can train in the public pool. To skip pooling and get a solo task, use a power-user account.'
-    : 'Use your CrowdGPT account. Power-user accounts receive a solo task instead of waiting for a pool.'
-  if (submit) submit.textContent = reg ? 'Create account' : 'Sign in'
-  if (pass) pass.autocomplete = reg ? 'new-password' : 'current-password'
-  const err = $('#signin-error')
-  if (err) err.hidden = true
+  const sw = $('#btn-signin')
+  if (sw) {
+    sw.hidden = !(signedInName || anonymousMode)
+    sw.textContent = signedInName ? t('Switch') : t('Sign in')
+  }
 }
-function showAuth(show) {
-  const card = $('#auth-card')
-  if (!card) return
-  card.hidden = !show
-  const cancel = $('#auth-cancel')
-  const canCancel = Boolean($('#btn-signin') && !$('#btn-signin').hidden)
-  if (cancel) cancel.hidden = !show || !canCancel
-  if (!show) return
-  const err = $('#signin-error')
-  if (err) err.hidden = true
-  const input = $('#signin-user')
-  if (input) input.focus()
+function setLoginMode(mode) {
+  const reg = mode === 'register'
+  const loginPanel = $('#login-screen')
+  const registerPanel = $('#register-screen')
+  if (loginPanel) loginPanel.classList.toggle('active', !reg)
+  if (registerPanel) registerPanel.classList.toggle('active', reg)
+  for (const id of ['#login-error', '#reg-error']) {
+    const box = $(id); if (box) box.hidden = true
+  }
+  const focus = reg ? $('#reg-user') : $('#login-user')
+  if (focus) setTimeout(() => focus.focus(), 0)
+}
+function showLogin(show) {
+  if (webgpuFailed) {
+    const login = $('#login-view'); if (login) login.hidden = true
+    const trainer = $('#trainer'); if (trainer) trainer.hidden = false
+    return
+  }
+  const loginView = $('#login-view')
+  const trainer = $('#trainer')
+  if (!loginView || !trainer) return
+  loginView.hidden = !show
+  trainer.hidden = show
+  const backRow = $('#login-back-row')
+  if (backRow) backRow.hidden = !(show && (hasStoredToken() || anonymousMode))
+  if (show) {
+    setLoginMode('signin')
+    const server = savedServerUrl()
+    for (const id of ['#login-server', '#reg-server']) {
+      const input = $(id); if (input) input.value = server
+    }
+  }
+}
+function showLoginError(boxId, message) {
+  const box = $(boxId)
+  if (!box) return
+  box.textContent = message || ''
+  box.hidden = !message
+}
+function authErrorText(e, isRegister) {
+  const status = Number(e?.status || 0)
+  const detail = String(e?.detail || e?.message || '').toLowerCase()
+  if (!status || /failed to fetch|network|load failed|reach server/.test(detail)) return t('Cannot reach server.')
+  if (status === 401 || (/invalid|password|credential/.test(detail) && !/weak|short/.test(detail))) return t('Invalid username or password.')
+  if (status === 409 || /taken|exists|already/.test(detail)) return /email/.test(detail) ? t('Email already registered.') : t('Username taken.')
+  if (status === 400 && /password/.test(detail)) return t('Password must be ≥6 chars.')
+  if (status === 400 || status === 422) return t('Check your input.')
+  return isRegister ? t('Registration failed.') : t('Login failed.')
+}
+async function submitAuth(isRegister) {
+  const form = isRegister ? $('#register-form') : $('#login-form')
+  const boxId = isRegister ? '#reg-error' : '#login-error'
+  const submit = isRegister ? $('#btn-register') : $('#btn-login')
+  const serverInput = isRegister ? $('#reg-server') : $('#login-server')
+  const usernameInput = isRegister ? $('#reg-user') : $('#login-user')
+  const emailInput = $('#reg-email')
+  const passInput = isRegister ? $('#reg-pass') : $('#login-pass')
+  const rememberInput = isRegister ? $('#reg-remember') : $('#login-remember')
+  if (!form || !window.CrowdGPTBrowserClient) return
+  showLoginError(boxId, '')
+  const server = saveServerUrl(serverInput?.value)
+  const username = usernameInput?.value.trim() || ''
+  const email = emailInput?.value.trim() || ''
+  const password = passInput?.value || ''
+  const remember = Boolean(rememberInput?.checked)
+  if (!username || !password || (isRegister && !email)) {
+    showLoginError(boxId, t('Check your input.'))
+    return
+  }
+  submit.disabled = true
+  submit.textContent = t(isRegister ? 'Creating account…' : 'Signing in…')
+  try {
+    const c = new window.CrowdGPTBrowserClient.Coordinator({ server, token: null })
+    const res = isRegister ? await c.register(username, email, password, remember) : await c.login(username, password, remember)
+    const name = res?.username || username
+    anonymousMode = false
+    setAccount(name)
+    form.reset()
+    if (rememberInput) rememberInput.checked = true
+    for (const id of ['#login-server', '#reg-server']) {
+      const input = $(id); if (input) input.value = savedServerUrl()
+    }
+    showLogin(false)
+    log(isRegister ? t('Account created: {name}.', { name }) : t('Signed in as {name}.', { name }))
+    if (liveController) {
+      const old = liveController
+      liveController = null
+      old.abort()
+      setTimeout(() => { if (!liveController) startPrepare() }, 120)
+    } else if (pendingStart && !backend) {
+      pendingStart = false
+      startPrepare()
+    }
+  } catch (e) {
+    showLoginError(boxId, authErrorText(e, isRegister))
+  } finally {
+    submit.disabled = false
+    submit.textContent = t(isRegister ? 'Create account' : 'Sign in')
+  }
 }
 async function refreshAccount() {
   if (!window.CrowdGPTBrowserClient) return
-  try {
-    const c = new window.CrowdGPTBrowserClient.Coordinator({})
-    if (!c.token) { setAccount(''); setAuthMode('signin'); showAuth(true); return }
-    const me = await c.me()
-    if (me?.username) { setAccount(me.username); showAuth(false) }
-    else {
-      try { localStorage.removeItem('crowdgpt_token'); sessionStorage.removeItem('crowdgpt_token') } catch {}
-      setAccount('')
-      setAuthMode('signin')
-      showAuth(true)
-    }
-  } catch {}
-}
-function initSignin() {
-  const form = $('#signin-form')
-  const err = $('#signin-error')
-  if (!form) return
-  setAuthMode('signin')
-  for (const btn of document.querySelectorAll('[data-auth-mode]')) {
-    btn.addEventListener('click', () => setAuthMode(btn.dataset.authMode))
+  const c = new window.CrowdGPTBrowserClient.Coordinator({})
+  if (!c.token) {
+    anonymousMode = false
+    setAccount('')
+    showLogin(true)
+    return
   }
-  const switchBtn = $('#btn-signin')
-  switchBtn?.addEventListener('click', () => { setAuthMode('signin'); showAuth(true) })
-  $('#auth-cancel')?.addEventListener('click', () => showAuth(false))
-  form.addEventListener('submit', async ev => {
-    ev.preventDefault()
-    err.hidden = true
-    const isRegister = authMode === 'register'
-    const username = $('#signin-user').value.trim()
-    const email = $('#signin-email').value.trim()
-    const password = $('#signin-pass').value
-    const remember = Boolean($('#signin-remember')?.checked)
-    const submit = $('#signin-submit')
-    submit.disabled = true
-    submit.textContent = isRegister ? 'Creating account…' : 'Signing in…'
-    try {
-      const c = new window.CrowdGPTBrowserClient.Coordinator({})
-      const res = isRegister
-        ? await c.register(username, email, password, remember)
-        : await c.login(username, password, remember)
-      const name = res?.username || username
-      setAccount(name)
-      form.reset()
-      const rem = $('#signin-remember')
-      if (rem) rem.checked = true
-      setAuthMode('signin')
-      showAuth(false)
-      log(isRegister ? `Account created: ${name}.` : `Signed in as ${name}.`)
-      if (liveController) {
-        const old = liveController
-        liveController = null
-        old.abort()
-        setTimeout(() => { if (!liveController) startPrepare() }, 120)
-      } else if (pendingStart && !backend) {
-        pendingStart = false
-        startPrepare()
-      }
-    } catch (e) {
-      err.textContent = e?.detail || e?.message || (isRegister ? 'Registration failed.' : 'Sign in failed.')
-      err.hidden = false
-    } finally {
-      submit.disabled = false
-      submit.textContent = authMode === 'register' ? 'Create account' : 'Sign in'
+  try {
+    const me = await c.me()
+    if (me?.username) {
+      anonymousMode = false
+      setAccount(me.username)
+      showLogin(false)
+    } else {
+      clearStoredToken()
+      setAccount('')
+      showLogin(true)
+    }
+  } catch (e) {
+    setAccount('')
+    showLogin(true)
+    showLoginError('#login-error', authErrorText(e, false))
+  }
+}
+function initAuth() {
+  setLoginMode('signin')
+  $('#login-form')?.addEventListener('submit', ev => { ev.preventDefault(); submitAuth(false) })
+  $('#register-form')?.addEventListener('submit', ev => { ev.preventDefault(); submitAuth(true) })
+  $('#go-register')?.addEventListener('click', () => setLoginMode('register'))
+  $('#go-login')?.addEventListener('click', () => setLoginMode('signin'))
+  $('#btn-login-back')?.addEventListener('click', () => showLogin(false))
+  $('#btn-signin')?.addEventListener('click', () => { showLogin(true) })
+  $('#btn-anon')?.addEventListener('click', () => {
+    clearStoredToken()
+    anonymousMode = true
+    setAccount('')
+    showLogin(false)
+    log(t('Training anonymously.'))
+    if (pendingStart && !backend) {
+      pendingStart = false
+      startPrepare()
     }
   })
+  const server = savedServerUrl()
+  for (const id of ['#login-server', '#reg-server']) {
+    const input = $(id); if (input) input.value = server
+  }
 }
 async function startPrepare() {
   if (liveController) return
   const startBtn = $('#btn-start')
-  if (!window.CrowdGPTBrowserClient) { log('Browser client script missing.'); return }
+  if (!window.CrowdGPTBrowserClient) { log(t('Browser client script missing.')); return }
   const account = new CrowdGPTBrowserClient.Coordinator({})
-  if (!account.token) {
+  if (!account.token && !anonymousMode) {
     pendingStart = true
-    setAuthMode('signin')
-    showAuth(true)
-    log('Sign in or create an account to start training.')
+    showLogin(true)
+    log(t('Sign in or create an account to start training.'))
     return
   }
   pendingStart = false
   if (startBtn) {
     startBtn.disabled = true
-    startBtn.textContent = 'Preparing…'
+    startBtn.textContent = t('Preparing…')
   }
   let g
   try { g = await ensureGpu() }
   catch (e) {
-    log(`WebGPU unavailable: ${e.message}`)
+    log(t('WebGPU unavailable: {message}', { message: e.message }))
     setDataState('Error')
     showUnsupported()
-    if (startBtn) { startBtn.disabled = true; startBtn.textContent = 'Start training' }
+    if (startBtn) { startBtn.disabled = true; startBtn.textContent = t('Start training') }
     return
   }
   const ctrl = new AbortController()
   liveController = ctrl
   let readyTrainer = null
-  $('#data-pool').textContent = 'Connecting…'
-  $('#data-task').textContent = 'None'
-  $('#data-dataset').textContent = 'Not loaded'
-  $('#data-weights').textContent = 'Not loaded'
+  $('#data-pool').textContent = t('Connecting…')
+  $('#data-task').textContent = t('None')
+  $('#data-dataset').textContent = t('Not loaded')
+  $('#data-weights').textContent = t('Not loaded')
   setDataProgress('Download', 0, 0)
   setDataState('Matching')
-  log('Connecting to the coordinator…')
+  log(t('Connecting to the coordinator…'))
   try {
     const client = new CrowdGPTBrowserClient.Coordinator({ backend: g })
     if (client.token) {
       client.me().then(me => { if (me?.username) setAccount(me.username) }).catch(() => {})
     } else {
       setAccount('')
-      log('Not signed in: waiting in the public pool. Sign in with a power-user account to train solo.')
+      log(t('Not signed in: waiting in the public pool. Sign in with a power-user account to train solo.'))
     }
     let waitNotice = false
     const md = await client.pollTask({
       signal: ctrl.signal,
       onWait({ fill, size, message }) {
         setDataState('Matching')
-        const label = fill && size ? `Pool ${fill}/${size}` : (message || 'Waiting')
+        const label = fill && size ? t('Pool {fill}/{size}', { fill, size }) : (message || t('Waiting'))
         $('#data-pool').textContent = label
-        if (startBtn) startBtn.textContent = fill && size ? `Waiting ${fill}/${size}…` : 'Waiting…'
+        if (startBtn) startBtn.textContent = fill && size ? t('Waiting {fill}/{size}…', { fill, size }) : t('Waiting…')
         if (!client.token && !waitNotice) {
           waitNotice = true
-          log('Still waiting for a pool. Sign in with a power-user account to skip pooling.')
+          log(t('Still waiting for a pool. Sign in with a power-user account to skip pooling.'))
         }
       },
     })
@@ -510,10 +612,9 @@ async function startPrepare() {
     const task = String(md.taskId || 'assigned')
     $('#data-task').textContent = task.length > 14 ? `${task.slice(0, 12)}…` : task
     const total = Number(md.shardConfig?.total || 2)
-    $('#data-pool').textContent = total === 1 ? 'Solo (power)' : `Pool ${total}/${total}`
+    $('#data-pool').textContent = total === 1 ? t('Solo (power)') : t('Pool {fill}/{size}', { fill: total, size: total })
     if (total === 1 && client.token) {
-      const acc = $('#data-account')
-      if (acc) acc.textContent = `${acc.textContent.split(' - ')[0]} - power solo`
+      setAccount(signedInName || '', t('power solo'))
     }
     setDataState('Dataset')
     const ds = await CrowdGPTBrowserClient.downloadDataset(md, {
@@ -521,14 +622,20 @@ async function startPrepare() {
       onProgress(p) { setDataProgress(p.label || 'Dataset', p.loaded, p.total) },
     })
     if (ctrl.signal.aborted) return
-    $('#data-dataset').textContent = `${ds.chunkIdx} - ${(ds.slice / 1048576).toFixed(1)} MB - ${ds.windows.toLocaleString('en-US')} windows`
+    $('#data-dataset').textContent = t('{id} - {mb} MB - {n} windows', {
+      id: ds.chunkIdx,
+      mb: (ds.slice / 1048576).toFixed(1),
+      n: ds.windows.toLocaleString('en-US'),
+    })
     setDataState('Weights')
     const w = await CrowdGPTBrowserClient.downloadWeights(md, {
       signal: ctrl.signal,
       onProgress(p) { setDataProgress(p.label || 'Weights', p.loaded, p.total) },
     })
     if (ctrl.signal.aborted) return
-    $('#data-weights').textContent = w.totalBytes ? `${(w.totalBytes / 1048576).toFixed(0)} MB cached` : 'Ready'
+    $('#data-weights').textContent = w.totalBytes
+      ? t('{n} MB cached', { n: (w.totalBytes / 1048576).toFixed(0) })
+      : t('Ready')
     if (window.CrowdGPTWebGPUModel) {
       setDataState('Loading')
       setDataProgress('model weights', 0, 1)
@@ -540,17 +647,21 @@ async function startPrepare() {
         onProgress(p) { setDataProgress(p.label || 'weights', p.loaded, p.total) },
         onRetry(label, attempt, e) {
           setDataProgress(label || 'weights', 0, 1)
-          log(`Retrying ${label || 'weights'} (attempt ${attempt + 1}): ${errorText(e)}`)
+          log(t('Retrying {label} (attempt {n}): {message}', {
+            label: label || t('weights'),
+            n: attempt + 1,
+            message: errorText(e),
+          }))
         },
       })
-      $('#data-weights').textContent = 'Loaded on GPU (bf16)'
+      $('#data-weights').textContent = t('Loaded on GPU (bf16)')
       window.CrowdGPTBrowserTrainer?.update({
         vram: Number(g.vramUsedGb || 0),
         vramTotal: g.vramTotal || 12,
         precision: 'fp32',
         adapter: g.name,
       })
-      log('Weights loaded into WebGPU buffers (bf16 packed).')
+      log(t('Weights loaded into WebGPU buffers (bf16 packed).'))
     }
     if (window.CrowdGPTWebGPUTrainer && g.weights) {
       const trainer = window.CrowdGPTWebGPUTrainer.createTrainer({ gpu: g, weights: g.weights, dataset: ds, meta: md, client })
@@ -559,25 +670,28 @@ async function startPrepare() {
     }
     setDataProgress('Ready', 1, 1)
     setDataState('Ready')
-    log(`Task ${task.slice(0, 8)} ready: ${ds.windows.toLocaleString('en-US')} windows, WebGPU fp32.`)
+    log(t('Task {id} ready: {n} windows, WebGPU fp32.', {
+      id: task.slice(0, 8),
+      n: ds.windows.toLocaleString('en-US'),
+    }))
   } catch (e) {
     if (e.name === 'AbortError') {
-      log('Task preparation stopped.')
+      log(t('Task preparation stopped.'))
       resetDataCard()
     } else {
-      log(`Task preparation failed: ${errorText(e)}`)
+      log(t('Task preparation failed: {message}', { message: errorText(e) }))
       setDataState('Error')
     }
   } finally {
     if (liveController === ctrl) liveController = null
     if (readyTrainer) {
       Promise.resolve(readyTrainer.start()).catch(e => {
-        log(`Training failed: ${errorText(e)}`)
+        log(t('Training failed: {message}', { message: errorText(e) }))
         window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
       })
     } else if (startBtn) {
       startBtn.disabled = false
-      startBtn.textContent = 'Start training'
+      startBtn.textContent = t('Start training')
     }
   }
 }
@@ -600,6 +714,45 @@ function initTheme() {
   }
   setTheme(saved, false)
 }
+function refreshLanguageUi() {
+  document.title = t('Browser trainer - CrowdGPT')
+  const meta = document.querySelector('meta[name="description"]')
+  if (meta) meta.content = t('A browser training tab for CrowdGPT. No install, powered by WebGPU when the backend is connected.')
+  window.CrowdGPTI18N?.apply()
+  setStatus(state.status)
+  setAccount(signedInName, accountNote)
+  if (state.status === 'idle' && !liveController) {
+    resetDataCard()
+  } else {
+    const ds = $('#data-state'); if (ds) ds.textContent = t(dataStateKey)
+    const pl = $('#data-progress-label'); if (pl) pl.textContent = t(dataProgressKey)
+  }
+  const note = $('#loss-note')
+  if (note && lossNoteState.key) note.textContent = t(lossNoteState.key, lossNoteState.vars)
+  for (const id of ['#login-error', '#reg-error']) {
+    const box = $(id)
+    if (box) { box.hidden = true; box.textContent = '' }
+  }
+  render()
+}
+function initLanguage() {
+  const i18n = window.CrowdGPTI18N
+  const sel = $('#lang-select')
+  if (!i18n) return
+  const supported = i18n.languages || ['en']
+  let saved = ''
+  try { saved = localStorage.getItem('crowdgpt_lang') || '' } catch {}
+  const nav = ((navigator.languages && navigator.languages[0]) || navigator.language || 'en').toLowerCase().split('-')[0]
+  const code = supported.includes(saved) ? saved : (supported.includes(nav) ? nav : 'en')
+  i18n.setLang(code, false)
+  if (sel) {
+    sel.value = code
+    sel.addEventListener('change', () => {
+      i18n.setLang(sel.value, true)
+      refreshLanguageUi()
+    })
+  }
+}
 for (const btn of document.querySelectorAll('[data-theme-choice]')) {
   btn.addEventListener('click', () => setTheme(btn.dataset.themeChoice))
 }
@@ -610,9 +763,10 @@ $('#btn-reset').addEventListener('click', resetAll)
 window.addEventListener('resize', renderChart)
 if ('ResizeObserver' in window) new ResizeObserver(renderChart).observe($('#loss-chart'))
 initTheme()
-initSignin()
+initLanguage()
+initAuth()
+refreshLanguageUi()
 refreshAccount()
-render()
 initWebGPU()
 
 window.CrowdGPTBrowserTrainer = {
@@ -622,7 +776,7 @@ window.CrowdGPTBrowserTrainer = {
     if (next.precision) state.precision = next.precision
     const start = $('#btn-start')
     if (start) start.disabled = false
-    log(`${next.name || 'Browser'} backend connected.`)
+    log(t('{name} backend connected.', { name: next.name || t('Browser') }))
     renderMetrics()
   },
   update(snapshot = {}) {

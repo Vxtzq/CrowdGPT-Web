@@ -1,0 +1,330 @@
+/* Real WebGPU training loop for the browser trainer. */
+{
+const DEFAULT_LR = 1e-4
+const DEFAULT_STEPS = 20
+
+function concatBatch(rows, tokens, seq) {
+  const out = new Uint32Array(tokens * seq)
+  for (let b = 0; b < rows.length; b++) out.set(rows[b], b * seq)
+  return out
+}
+
+function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
+  const kernels = gpu.kernels
+  const config = window.CrowdGPTWebGPUModel.CONFIG
+  const cc = meta?.crossCheck || {}
+  const batchSize = Math.max(1, Number(cc.targetBatchSize || dataset?.bs || 2))
+  const totalSteps = Math.max(1, Number(opts.steps || cc.targetLocalSteps || DEFAULT_STEPS))
+  const lr = Number(opts.lr || cc.targetLr || DEFAULT_LR)
+  const seqLen = Math.max(1, Number(dataset?.tps ? dataset.tps - 1 : (dataset?.spec?.tps ? dataset.spec.tps - 1 : 64)))
+  const maxBuf = Number(gpu.device?.limits?.maxBufferSize || 0)
+  const maxBind = Number(gpu.device?.limits?.maxStorageBufferBindingSize || 0)
+  const limitBytes = Math.min(maxBuf || Infinity, maxBind || Infinity)
+  const deviceCapMb = Number.isFinite(limitBytes) ? Math.max(64, Math.floor(limitBytes * 0.9 / 1048576)) : 1024
+  const chunkMb = Math.min(1024, deviceCapMb, Math.max(64, Math.round((Number(gpu.vramTotal || 12) - 7.67) * 240)))
+  const chunkBytes = Number(opts.chunkBytes || chunkMb * 1024 * 1024)
+  const state = {
+    running: false,
+    paused: false,
+    busy: false,
+    step: 0,
+    totalSteps,
+    elapsed: 0,
+    startedAt: 0,
+    lossSum: 0,
+    lossSq: 0,
+    lossCount: 0,
+    lastLoss: null,
+    tokensProcessed: 0,
+    uploaded: false,
+  }
+  let optimizer = null
+  let tokenizer = null
+  let ticker = 0
+  let stepStartedAt = 0
+  let generation = 0
+  const pendingOptimizers = []
+  const disposeOptimizer = (opt) => {
+    if (!opt || typeof opt.destroy !== 'function') return
+    const queue = kernels?.device?.queue
+    if (queue && typeof queue.onSubmittedWorkDone === 'function') {
+      queue.onSubmittedWorkDone().then(() => { try { opt.destroy() } catch {} }).catch(() => {})
+    } else {
+      try { opt.destroy() } catch {}
+    }
+  }
+  const yieldUi = () => new Promise(resolve => {
+    if (typeof requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
+      requestAnimationFrame(() => resolve())
+    } else {
+      setTimeout(resolve, 0)
+    }
+  })
+
+  const snapshot = (extra = {}) => ({
+    status: state.running ? (state.paused ? 'paused' : 'running') : 'idle',
+    step: state.step,
+    totalSteps: state.totalSteps,
+    elapsed: state.elapsed,
+    tps: extra.tps ?? 0,
+    loss: extra.loss ?? null,
+    vram: extra.vram ?? Number(gpu.vramUsedGb || 0),
+    vramTotal: gpu.vramTotal || 12,
+    temp: null,
+    precision: 'fp32',
+    adapter: gpu.name,
+    ...extra,
+  })
+
+  async function ensureOptimizer() {
+    if (!optimizer) {
+      optimizer = await window.CrowdGPTWebGPUOptimizer.createOptimizer(kernels, weights, {
+        lr, beta1: 0.9, beta2: 0.95, eps: 1e-8, weightDecay: 0.01,
+      })
+    }
+    return optimizer
+  }
+
+  async function stepOnce() {
+    if (!dataset || typeof dataset.getBatch !== 'function') throw new Error('No dataset loaded for training.')
+    const myGeneration = generation
+    const batch = dataset.getBatch(state.step, batchSize)
+    const rows = batch?.input || []
+    if (!rows.length) throw new Error('Dataset returned an empty batch.')
+    const currentBatch = rows.length
+    const currentSeq = Number(rows[0].length || seqLen)
+    const tokens = currentBatch * currentSeq
+    const inputIds = concatBatch(rows, currentBatch, currentSeq)
+    const targets = concatBatch(batch.target || [], currentBatch, currentSeq)
+    const promptIds = inputIds.subarray(tokens - currentSeq, tokens).slice(-16)
+    const prompt = tokenizer ? tokenizer.decodeIds(promptIds).slice(-120) : ''
+    const opt = await ensureOptimizer()
+    const t0 = performance.now()
+    stepStartedAt = t0
+    const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
+      config, batch: currentBatch, seq: currentSeq, inputIds, targets,
+      returnCache: true, yield: yieldUi, capturePredictions: true, chunkBytes,
+    })
+    const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
+      config, yield: yieldUi, chunkBytes,
+    })
+    await opt.step(b.grads, b.wteRows, b.engramRows, { config, lr, yield: yieldUi })
+    if (myGeneration !== generation) return { cancelled: true }
+    const dt = Math.max(1e-3, (performance.now() - t0) / 1000)
+    state.step += 1
+    state.elapsed += dt
+    stepStartedAt = 0
+    state.tokensProcessed += tokens
+    const loss = f.loss
+    state.lossSum += loss
+    state.lossSq += loss * loss
+    state.lossCount += 1
+    state.lastLoss = loss
+    const point = { step: state.step, loss }
+    const tps = tokens / dt
+    if (client) {
+      const prev = Number(client.tokensPerSec) || tps
+      client.tokensPerSec = prev * 0.7 + tps * 0.3
+      try { localStorage.setItem('crowdgpt_webgpu_tps', String(Math.round(client.tokensPerSec))) } catch {}
+    }
+    const predictions = (f.predictions || []).map(t => ({
+      word: tokenizer ? tokenizer.tokenText(t.id) : `#${t.id}`,
+      p: Number((t.probability * 100).toFixed(1)),
+    }))
+    window.CrowdGPTBrowserTrainer?.update({
+      status: state.running ? (state.paused ? 'paused' : 'running') : 'idle',
+      step: state.step,
+      totalSteps: state.totalSteps,
+      elapsed: state.elapsed,
+      tps,
+      loss,
+      predictions,
+      prompt,
+      vram: Number(gpu.vramUsedGb || 0),
+      vramTotal: gpu.vramTotal || 12,
+      precision: 'fp32',
+      adapter: gpu.name,
+      points: Array.isArray(window.CrowdGPTBrowserTrainer?.state?.points)
+        ? [...window.CrowdGPTBrowserTrainer.state.points, point]
+        : [point],
+    })
+    return { loss, tps, tokens }
+  }
+
+  async function uploadDelta() {
+    if (state.uploaded || !optimizer || !client || !window.CrowdGPTWebGPUDelta) return
+    const D = window.CrowdGPTWebGPUDelta
+    const count = Math.max(1, state.lossCount)
+    const mean = state.lossSum / count
+    const variance = Math.max(0, state.lossSq / count - mean * mean)
+    window.CrowdGPTBrowserTrainer?.update({ log: 'Building sparse delta…' })
+    try {
+      const file = await D.buildDeltaBundle(kernels, weights, optimizer, meta, {
+        steps: state.step,
+        tokens: state.tokensProcessed,
+        batchSize,
+        loss: mean,
+        lastLoss: state.lastLoss,
+        lossStd: Math.sqrt(variance),
+        lossSamples: state.lossCount,
+      })
+      const mb = (file.bytes.length / 1048576).toFixed(2)
+      window.CrowdGPTBrowserTrainer?.update({
+        log: `Uploading sparse delta (${mb} MB, ${file.header.baseCount.toLocaleString('en-US')} entries)…`,
+      })
+      const resp = await client.submitDelta(file.bytes, file.header)
+      state.uploaded = true
+      const duplicate = resp && resp.duplicate
+      window.CrowdGPTBrowserTrainer?.update({
+        log: duplicate ? `Delta not counted again (${resp.reason || 'duplicate'}).` : 'Delta submitted to the coordinator.',
+      })
+    } catch (e) {
+      window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}` })
+      console.error('Delta upload failed:', e)
+    }
+  }
+
+  async function loop() {
+    if (state.busy) return
+    state.busy = true
+    let completed = false
+    try {
+      while (state.running && !state.paused && state.step < state.totalSteps) {
+        await stepOnce()
+        if (state.running && !state.paused && state.step < state.totalSteps) {
+          await new Promise(resolve => setTimeout(resolve, 0))
+        }
+      }
+      if (state.running && !state.paused && state.step >= state.totalSteps) completed = true
+    } catch (e) {
+      state.running = false
+      window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
+      window.CrowdGPTBrowserTrainer?.update({ log: `Training failed: ${e.message}` })
+      console.error('WebGPU training failed:', e)
+    } finally {
+      state.busy = false
+      while (pendingOptimizers.length) disposeOptimizer(pendingOptimizers.shift())
+    }
+    if (completed) {
+      state.running = false
+      if (ticker) { clearInterval(ticker); ticker = 0 }
+      window.CrowdGPTBrowserTrainer?.update({
+        status: 'done',
+        step: state.step,
+        totalSteps: state.totalSteps,
+        elapsed: state.elapsed,
+        tps: 0,
+        log: 'WebGPU training task complete.',
+      })
+      await uploadDelta()
+    }
+  }
+
+  return {
+    name: 'WebGPU trainer',
+    precision: 'fp32',
+    async start() {
+      if (state.running) return
+      while (state.busy) await new Promise(resolve => setTimeout(resolve, 50))
+      if (state.running) return
+      if (state.step >= state.totalSteps) this.reset()
+      state.running = true
+      state.paused = false
+      if (!state.startedAt) state.startedAt = performance.now()
+      state.elapsed = 0
+      window.CrowdGPTBrowserTrainer?.update({
+        status: 'running',
+        step: state.step,
+        totalSteps: state.totalSteps,
+        elapsed: state.elapsed,
+        tps: 0,
+        loss: null,
+        predictions: [],
+        prompt: '',
+        points: [],
+        vram: Number(gpu.vramUsedGb || 0),
+        vramTotal: gpu.vramTotal || 12,
+        precision: 'fp32',
+        adapter: gpu.name,
+        log: 'WebGPU training started.',
+      })
+      if (!tokenizer && window.CrowdGPTWebGPUTokenizer) {
+        try { tokenizer = await window.CrowdGPTWebGPUTokenizer.load() }
+        catch (e) { console.warn('Tokenizer unavailable:', e) }
+      }
+      if (ticker) clearInterval(ticker)
+      ticker = setInterval(() => {
+        if (!state.running || state.paused || !stepStartedAt) return
+        const live = state.elapsed + (performance.now() - stepStartedAt) / 1000
+        window.CrowdGPTBrowserTrainer?.update({
+          status: 'running',
+          step: state.step,
+          totalSteps: state.totalSteps,
+          elapsed: live,
+          vram: Number(gpu.vramUsedGb || 0),
+        })
+      }, 500)
+      await loop()
+    },
+    pause() {
+      if (!state.running) return
+      state.paused = true
+      window.CrowdGPTBrowserTrainer?.update({
+        status: 'paused',
+        step: state.step,
+        totalSteps: state.totalSteps,
+        elapsed: state.elapsed,
+        log: 'WebGPU training paused.',
+      })
+    },
+    resume() {
+      if (!state.running || !state.paused) return
+      state.paused = false
+      window.CrowdGPTBrowserTrainer?.update({
+        status: 'running',
+        step: state.step,
+        totalSteps: state.totalSteps,
+        elapsed: state.elapsed,
+        log: 'WebGPU training resumed.',
+      })
+      return loop()
+    },
+    reset() {
+      generation += 1
+      state.running = false
+      state.paused = false
+      if (ticker) { clearInterval(ticker); ticker = 0 }
+      stepStartedAt = 0
+      state.step = 0
+      state.elapsed = 0
+      state.startedAt = 0
+      state.lossSum = 0
+      state.lossSq = 0
+      state.lossCount = 0
+      state.lastLoss = null
+      state.tokensProcessed = 0
+      state.uploaded = false
+      if (optimizer) {
+        if (state.busy) pendingOptimizers.push(optimizer)
+        else disposeOptimizer(optimizer)
+        optimizer = null
+      }
+      window.CrowdGPTBrowserTrainer?.state &&
+        window.CrowdGPTBrowserTrainer.update({
+          status: 'idle',
+          step: 0,
+          totalSteps: state.totalSteps,
+          elapsed: 0,
+          tps: 0,
+          loss: null,
+          predictions: [],
+          prompt: '',
+          points: [],
+          vram: Number(gpu.vramUsedGb || 0),
+        })
+    },
+  }
+}
+
+window.CrowdGPTWebGPUTrainer = { createTrainer }
+}

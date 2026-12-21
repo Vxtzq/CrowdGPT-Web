@@ -317,6 +317,9 @@ async function ensureGpu() {
   if (!window.CrowdGPTWebGPU) throw new Error(t('WebGPU backend script missing.'))
   if (!window.CrowdGPTWebGPUKernels) throw new Error(t('WebGPU kernels script missing.'))
   gpu = await window.CrowdGPTWebGPU.init()
+  if (gpu.software) {
+    throw new Error(t('WebGPU is using SwiftShader software rendering. Restart Chrome with --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan.'))
+  }
   const kernels = await window.CrowdGPTWebGPUKernels.create(gpu)
   const test = await kernels.selfTest()
   const required = ['matmul', 'matmulBf16', 'layernorm', 'softmax', 'silu', 'scale', 'add', 'mul', 'adamw']

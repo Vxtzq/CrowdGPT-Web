@@ -18,6 +18,7 @@ const WebGpuBackend = {
     }
     const device = await adapter.requestDevice(Object.keys(requiredLimits).length ? { requiredLimits } : {})
     const name = [info.description, info.device, info.vendor, info.architecture].filter(Boolean).join(' ').trim() || 'WebGPU adapter'
+    const software = /swiftshader|llvmpipe|software/i.test(name) || /swiftshader/i.test(String(info.architecture || ''))
     let vramTotal = opts.vramGb || 12
     try {
       const saved = Number(localStorage.getItem('crowdgpt_vram_gb') || 0)
@@ -65,6 +66,7 @@ const WebGpuBackend = {
       backend: 'WEBGPU',
       precision: 'fp32',
       name,
+      software,
       info,
       adapter,
       device,

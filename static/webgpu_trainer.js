@@ -23,6 +23,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   const deviceCapMb = Number.isFinite(limitBytes) ? Math.max(64, Math.floor(limitBytes * 0.9 / 1048576)) : 1024
   const chunkMb = Math.min(1024, deviceCapMb, Math.max(64, Math.round((Number(gpu.vramTotal || 12) - 7.67) * 240)))
   const chunkBytes = Number(opts.chunkBytes || chunkMb * 1024 * 1024)
+  const cacheLogits = Boolean(opts.logitsCache)
   const state = {
     running: false,
     paused: false,
@@ -112,6 +113,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
       config, batch: currentBatch, seq: currentSeq, inputIds, targets,
       returnCache: true, yield: yieldUi, capturePredictions: true, chunkBytes,
+      cacheLogits,
     })
     phaseLog('Forward pass done; starting backward.')
     const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
@@ -178,6 +180,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         lastLoss: state.lastLoss,
         lossStd: Math.sqrt(variance),
         lossSamples: state.lossCount,
+        yield: yieldUi,
       })
       const mb = (file.bytes.length / 1048576).toFixed(2)
       window.CrowdGPTBrowserTrainer?.update({
@@ -190,7 +193,8 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         log: duplicate ? `Delta not counted again (${resp.reason || 'duplicate'}).` : 'Delta submitted to the coordinator.',
       })
     } catch (e) {
-      window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}` })
+      const detail = typeof e?.detail === 'string' ? e.detail : (e?.detail ? JSON.stringify(e.detail) : '')
+      window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}${detail ? ` ${detail}` : ''}` })
       console.error('Delta upload failed:', e)
     }
   }
@@ -202,7 +206,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     try {
       while (state.running && !state.paused && state.step < state.totalSteps) {
         await stepOnce()
-        if (state.running && !state.paused && state.step < state.totalSteps) {
+        if (state.running && !state.paused && state.step < state.totalSteps && document.visibilityState === 'visible') {
           await new Promise(resolve => setTimeout(resolve, 0))
         }
       }

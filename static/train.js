@@ -674,7 +674,7 @@ async function startPrepare() {
       log(t('Weights loaded into WebGPU buffers (bf16 packed).'))
     }
     if (window.CrowdGPTWebGPUTrainer && g.weights) {
-      const trainer = window.CrowdGPTWebGPUTrainer.createTrainer({ gpu: g, weights: g.weights, dataset: ds, meta: md, client })
+      const trainer = window.CrowdGPTWebGPUTrainer.createTrainer({ gpu: g, weights: g.weights, dataset: ds, meta: md, client, opts: { logitsCache: loadVramMode() === 'high' } })
       window.CrowdGPTBrowserTrainer.attachBackend(trainer)
       readyTrainer = trainer
     }
@@ -763,6 +763,19 @@ function initLanguage() {
     })
   }
 }
+function loadVramMode() {
+  try { return localStorage.getItem('crowdgpt_vram_mode') === 'high' ? 'high' : 'standard' } catch { return 'standard' }
+}
+function initVramMode() {
+  const sel = $('#vram-mode')
+  if (!sel) return
+  sel.value = loadVramMode()
+  sel.addEventListener('change', () => {
+    const mode = sel.value === 'high' ? 'high' : 'standard'
+    try { localStorage.setItem('crowdgpt_vram_mode', mode) } catch {}
+    log(t(mode === 'high' ? 'High VRAM mode enabled for the next task.' : 'Standard VRAM mode enabled for the next task.'))
+  })
+}
 for (const btn of document.querySelectorAll('[data-theme-choice]')) {
   btn.addEventListener('click', () => setTheme(btn.dataset.themeChoice))
 }
@@ -793,6 +806,7 @@ if ('ResizeObserver' in window) new ResizeObserver(renderChart).observe($('#loss
 initTheme()
 initLanguage()
 initAuth()
+initVramMode()
 refreshLanguageUi()
 refreshAccount()
 initWebGPU()

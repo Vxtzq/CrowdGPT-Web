@@ -16,21 +16,20 @@ const bf16Lut = new Float32Array(65536)
   }
 }
 
+const _convF32 = new Float32Array(1)
+const _convU32 = new Uint32Array(_convF32.buffer)
+
 function f32ToBf16Bits(value) {
-  const f = new Float32Array(1)
-  const u = new Uint32Array(f.buffer)
-  f[0] = Number(value)
-  const bits = u[0]
+  _convF32[0] = Number(value)
+  const bits = _convU32[0]
   if ((bits & 0x7f800000) === 0x7f800000) return ((bits >>> 16) & 0x007f) | (bits & 0x8000) | 0x7f80
   const rounding = 0x7fff + ((bits >>> 16) & 1)
   return ((bits + rounding) >>> 16) & 0xffff
 }
 
 function f32ToF16Bits(value) {
-  const f = new Float32Array(1)
-  const u = new Uint32Array(f.buffer)
-  f[0] = Number(value)
-  const x = u[0]
+  _convF32[0] = Number(value)
+  const x = _convU32[0]
   const sign = (x >>> 16) & 0x8000
   let exp = ((x >>> 23) & 0xff) - 127 + 15
   let mant = x & 0x007fffff
@@ -107,7 +106,7 @@ function selectTopK(values, frac = COORDINATOR_DELTA_FRAC, minEntries = 1) {
   return { indices, values: outValues }
 }
 
-function encodeSparseBlock(pairs, total) {
+function sparseBlockBuffer(pairs, total) {
   let count = 0
   for (const p of pairs) count += p.indices.length
   const out = new Uint8Array(SPARSE_HEADER_BYTES + count * ENTRY_BYTES)
@@ -115,19 +114,38 @@ function encodeSparseBlock(pairs, total) {
   const dv = new DataView(out.buffer, out.byteOffset, out.byteLength)
   dv.setUint32(4, count, true)
   dv.setUint32(8, total >>> 0, true)
-  let indexAt = SPARSE_HEADER_BYTES
+  const u32 = new Uint32Array(out.buffer, out.byteOffset + SPARSE_HEADER_BYTES, count)
+  let pos = 0
   for (const p of pairs) {
-    for (let i = 0; i < p.indices.length; i++) {
-      dv.setUint32(indexAt, p.indices[i] >>> 0, true)
-      indexAt += 4
+    u32.set(p.indices, pos)
+    pos += p.indices.length
+  }
+  const u16 = new Uint16Array(out.buffer, out.byteOffset + SPARSE_HEADER_BYTES + count * 4, count)
+  return { out, u16, count }
+}
+
+function encodeSparseBlock(pairs, total) {
+  const { out, u16, count } = sparseBlockBuffer(pairs, total)
+  let at = 0
+  for (const p of pairs) {
+    const vals = p.values
+    for (let i = 0; i < vals.length; i++) u16[at++] = f32ToBf16Bits(vals[i])
+  }
+  return out
+}
+
+async function encodeSparseBlockAsync(pairs, total, opts = {}) {
+  const { out, u16, count } = sparseBlockBuffer(pairs, total)
+  let at = 0
+  let sinceYield = 0
+  for (const p of pairs) {
+    const vals = p.values
+    for (let i = 0; i < vals.length; i++) {
+      u16[at++] = f32ToBf16Bits(vals[i])
+      if ((++sinceYield & 0x7ffff) === 0 && opts.yield) await opts.yield()
     }
   }
-  for (const p of pairs) {
-    for (let i = 0; i < p.values.length; i++) {
-      dv.setUint16(indexAt, f32ToBf16Bits(p.values[i]), true)
-      indexAt += 2
-    }
-  }
+  if (opts.yield) await opts.yield()
   return out
 }
 
@@ -397,6 +415,51 @@ async function openSafetensorsData(url, opts = {}) {
   }
 }
 
+const EMB_SHARED_ALPHA = 0.1
+const EMB_SHARED_AT = Date.parse('2026-12-05T18:00:00Z')
+
+function embSharedBeta(meta, opts = {}) {
+  let beta = Number(opts.embShared ?? meta?.modelConfig?.embShared ?? EMB_SHARED_ALPHA)
+  if (!Number.isFinite(beta)) beta = EMB_SHARED_ALPHA
+  beta = Math.min(1, Math.max(0, beta))
+  if (beta >= 1) return 1
+  const created = Number(meta?.createdAt)
+  if (!Number.isFinite(created) || created < EMB_SHARED_AT) return 1
+  return beta
+}
+
+async function computeWteDeltaMean(kernels, weights, baseUrl, layout, opts = {}) {
+  const param = layout.byName.get('wte.weight') || layout.params[0]
+  if (!param || param.name !== 'wte.weight' || param.shape.length !== 2) return null
+  const rows = param.shape[0]
+  const dim = param.shape[1]
+  const modelStore = weights.model || weights
+  const device = kernels.device
+  const chunkElems = Math.max(2, (opts.chunkElems || 1_000_000) & ~1)
+  const stream = await openSafetensorsData(baseUrl, opts)
+  const mean = new Float64Array(dim)
+  let offset = 0
+  let chunks = 0
+  while (offset < param.numel) {
+    const n = Math.min(chunkElems, param.numel - offset)
+    const bytesLen = n * 2
+    const baseBytes = await stream.readExact(bytesLen)
+    const ref = modelStore.resolveByteRange((param.offset + offset) * 2, bytesLen)
+    const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
+    const baseU16 = new Uint16Array(baseBytes.buffer, baseBytes.byteOffset, n)
+    const curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+    let col = offset % dim
+    for (let j = 0; j < n; j++) {
+      mean[col] += bf16Lut[curU16[j]] - bf16Lut[baseU16[j]]
+      if (++col === dim) col = 0
+    }
+    offset += n
+    if ((++chunks & 3) === 0 && opts.yield) await opts.yield()
+  }
+  for (let d = 0; d < dim; d++) mean[d] /= rows
+  return mean
+}
+
 async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
   const frac = opts.frac ?? COORDINATOR_DELTA_FRAC
   const modelStore = weights.model || weights
@@ -404,12 +467,17 @@ async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
   const stream = await openSafetensorsData(baseUrl, opts)
   const device = kernels.device
   const chunkElems = Math.max(2, (opts.chunkElems || 1_000_000) & ~1)
+  const wteMean = opts.wteMean || null
+  const projFactor = opts.embBeta != null && opts.embBeta < 1 ? 1 - opts.embBeta : 0
   const pairs = []
   let entries = 0
   let processed = 0
+  let chunks = 0
   for (const param of layout.params) {
     const k = Math.max(1, Math.min(param.numel, Math.round(frac * param.numel)))
     const top = new StreamingTopK(k)
+    const isWte = param.name === 'wte.weight'
+    const dimWte = param.shape.length === 2 ? param.shape[1] : 1
     let offset = 0
     while (offset < param.numel) {
       const n = Math.min(chunkElems, param.numel - offset)
@@ -420,18 +488,24 @@ async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
       const baseU16 = new Uint16Array(baseBytes.buffer, baseBytes.byteOffset, n)
       const curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
       const globalStart = param.offset + offset
+      let col = offset % dimWte
       for (let j = 0; j < n; j++) {
-        top.push(globalStart + j, bf16Lut[curU16[j]] - bf16Lut[baseU16[j]])
+        let delta = bf16Lut[curU16[j]] - bf16Lut[baseU16[j]]
+        if (isWte && projFactor && wteMean) delta -= projFactor * wteMean[col]
+        top.push(globalStart + j, delta)
+        if (++col === dimWte) col = 0
       }
       offset += n
+      if ((++chunks & 3) === 0 && opts.yield) await opts.yield()
     }
     const picked = top.result()
     pairs.push({ indices: picked.indices, values: picked.values })
     entries += picked.indices.length
     processed += param.numel
     opts.onProgress?.({ phase: 'delta', loaded: processed, total: layout.size, param: param.name })
+    if (opts.yield) await opts.yield()
   }
-  return { block: encodeSparseBlock(pairs, layout.size), pairs, entries, total: layout.size }
+  return { block: await encodeSparseBlockAsync(pairs, layout.size, opts), pairs, entries, total: layout.size }
 }
 
 async function computeEngramDelta(kernels, engramStore, baseRows, dim, opts = {}) {
@@ -463,8 +537,16 @@ async function buildDeltaBundle(kernels, weights, optimizer, meta, opts = {}) {
   const urls = window.CrowdGPTBrowserClient.weightUrls(meta)
   const modelUrl = urls.find(f => f.role === 'model')?.url
   if (!modelUrl) throw new Error('model weights URL missing for delta')
+  const embBeta = embSharedBeta(meta, opts)
+  const layout = window.CrowdGPTWebGPUModel.parameterLayout()
+  const wteMean = embBeta < 1
+    ? await computeWteDeltaMean(kernels, weights, modelUrl, layout, {
+        chunkElems: opts.chunkElems, signal: opts.signal, yield: opts.yield,
+      })
+    : null
   const dense = await computeDenseDelta(kernels, weights, modelUrl, {
     frac, chunkElems: opts.chunkElems, signal: opts.signal, onProgress: opts.onProgress,
+    yield: opts.yield, embBeta, wteMean, layout,
   })
   const engramStore = weights.engram || null
   const engram = engramStore && optimizer?.baseEngramRows?.size
@@ -485,7 +567,7 @@ async function buildDeltaBundle(kernels, weights, optimizer, meta, opts = {}) {
     baseBytes: dense.block.length,
     baseCount: dense.entries,
     paradigm: 'backprop',
-    deltaSchema: 'plain',
+    deltaSchema: embBeta < 1 ? 'embproj1' : 'plain',
     dilocoInner: 0,
     optimizerSteps: steps,
     accum: 1,
@@ -552,6 +634,8 @@ window.CrowdGPTWebGPUDelta = {
   selectTopK,
   StreamingTopK,
   encodeSparseBlock,
+  encodeSparseBlockAsync,
+  embSharedBeta,
   buildSparseBaseBlock,
   selectEngramRows,
   engramQ4RowBytes,

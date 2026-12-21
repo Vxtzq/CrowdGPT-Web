@@ -154,7 +154,7 @@ async function forward(kernels, weights, opts = {}) {
   const take = (t) => { alive.delete(t); return t }
   const release = (t) => { if (t && alive.delete(t)) t.destroy() }
   const cache = opts.returnCache
-    ? { batch, seq, tokens, ids: Array.from(ids), targets: Array.from(targets), layers: [] }
+    ? { batch, seq, tokens, ids: Array.from(ids), targets: Array.from(targets), layers: [], lmLogits: opts.cacheLogits ? [] : null }
     : null
 
   let cos = null
@@ -246,6 +246,7 @@ async function forward(kernels, weights, opts = {}) {
             probability: Math.exp(t.value - maxVal) / denom,
           }))
         }
+        if (cache && cache.lmLogits) cache.lmLogits.push(take(logitsChunk))
         release(logitsChunk); release(targetChunk); release(lossChunk)
         if (opts.yield) await opts.yield()
       }
@@ -279,6 +280,7 @@ async function forward(kernels, weights, opts = {}) {
       const kill = (t) => { if (!t || seen.has(t)) return; seen.add(t); try { t.destroy() } catch {} }
       if (cache) {
         kill(cache.cos); kill(cache.sin); kill(cache.preFinal); kill(cache.finalHidden)
+        for (const t of cache.lmLogits || []) kill(t)
         for (const lc of cache.layers || []) for (const k of Object.keys(lc)) kill(lc[k])
       }
       kill(cos); kill(sin)

@@ -6,6 +6,7 @@
 .tr-tools{margin-inline-start:auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
 .tr-lang-select{min-height:36px;padding:0 8px;border:1px solid var(--rule);border-radius:var(--r);background:var(--paper);color:var(--soft);font:13px/1 var(--text)}
 .tr-lang-select:hover{color:var(--ink);border-color:var(--ink)}
+.tr-mini-select{min-height:30px;padding:0 8px;border:1px solid var(--rule);border-radius:6px;background:var(--paper);color:var(--ink);font:13px var(--text)}
 .tr-theme{display:inline-flex;border:1px solid var(--rule);border-radius:var(--r);overflow:hidden}
 .tr-theme button{min-height:36px;padding:0 12px;border:0;background:var(--paper);color:var(--soft);font-size:13px;line-height:1}
 .tr-theme button+button{border-inline-start:1px solid var(--rule)}

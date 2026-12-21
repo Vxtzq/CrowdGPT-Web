@@ -29,6 +29,7 @@ function destroyCache(cache) {
     if (t.buffer && typeof t.buffer.destroy === 'function') t.destroy()
   }
   kill(cache.cos); kill(cache.sin); kill(cache.preFinal); kill(cache.finalHidden)
+  for (const t of cache.lmLogits || []) kill(t)
   for (const lc of cache.layers || []) {
     for (const k of Object.keys(lc)) kill(lc[k])
   }
@@ -88,12 +89,14 @@ async function backward(kernels, weights, cache, opts = {}) {
     let chunkTokens = rawChunk >= 64 ? Math.floor(rawChunk / 64) * 64 : rawChunk
     if (!aligned) chunkTokens = tokens
     chunkTokens = Math.max(1, Math.min(tokens, chunkTokens))
+    let chunkIndex = 0
     for (let start = 0; start < tokens; start += chunkTokens) {
       const n = Math.min(chunkTokens, tokens - start)
       const hiddenChunk = start === 0
         ? cache.finalHidden
         : kernels.viewF32(cache.finalHidden, start * dim, [n, dim])
-      const logitsChunk = keep(await kernels.matmulBf16B(hiddenChunk, wte, n, vocab, dim, { transposeB: true }))
+      const cachedLogits = cache.lmLogits ? cache.lmLogits[chunkIndex] : null
+      const logitsChunk = cachedLogits || keep(await kernels.matmulBf16B(hiddenChunk, wte, n, vocab, dim, { transposeB: true }))
       const targetChunk = keep(kernels.u32Tensor(Uint32Array.from(cache.targets.slice(start, start + n))))
       const dlogitsChunk = keep(await kernels.crossEntropyBackward(logitsChunk, targetChunk, n, vocab))
       const dfinalChunk = keep(await kernels.matmulBf16BNT(dlogitsChunk, wte, n, dim, vocab))
@@ -101,7 +104,14 @@ async function backward(kernels, weights, cache, opts = {}) {
       await kernels.matmul(dlogitsChunk, hiddenChunk, vocab, dim, n, {
         transposeA: true, accumulate: true, out: dWteF32,
       })
-      drop(logitsChunk); drop(targetChunk); drop(dlogitsChunk); drop(dfinalChunk)
+      if (cachedLogits) {
+        cache.lmLogits[chunkIndex] = null
+        try { cachedLogits.destroy() } catch {}
+      } else {
+        drop(logitsChunk)
+      }
+      drop(targetChunk); drop(dlogitsChunk); drop(dfinalChunk)
+      chunkIndex += 1
       if (opts.sync !== false) await kernels.device.queue.onSubmittedWorkDone()
       if (opts.yield) await opts.yield()
     }

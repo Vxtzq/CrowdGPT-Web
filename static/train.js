@@ -299,11 +299,13 @@ function resetAll() {
   if (wasActive) log(t('Preview reset.'))
 }
 
-function showUnsupported() {
+function showUnsupported(software = false) {
   webgpuFailed = true
-  const section = $('#webgpu-unsupported')
-  if (!section) return
-  section.hidden = false
+  const generic = $('#webgpu-unsupported')
+  const setup = $('#linux-setup')
+  if (!generic && !setup) return
+  if (generic) generic.hidden = software
+  if (setup) setup.hidden = !software
   const login = $('#login-view')
   if (login) login.hidden = true
   const trainer = $('#trainer')
@@ -336,15 +338,14 @@ async function ensureGpu() {
 async function initWebGPU() {
   try { await ensureGpu() }
   catch (e) {
+    const software = /swiftshader/i.test(String(e?.message || ''))
     log(t('WebGPU unavailable: {message}', { message: e.message }))
     const detail = $('#unsupported-detail')
-    if (detail && e?.message) detail.textContent = e.message
-    const guide = $('#linux-guide')
-    if (guide) guide.hidden = !/swiftshader/i.test(String(e?.message || ''))
+    if (!software && detail && e?.message) detail.textContent = e.message
     console.error('WebGPU unavailable:', e)
     state.adapter = 'Not supported'
     renderMetrics()
-    showUnsupported()
+    showUnsupported(software)
   }
 }
 
@@ -773,9 +774,10 @@ $('#copy-linux-cmd')?.addEventListener('click', async () => {
     try { copied = document.execCommand('copy') } catch {}
   }
   if (btn) {
-    const previous = btn.textContent
-    btn.textContent = t(copied ? 'Copied' : 'Copy command')
-    setTimeout(() => { btn.textContent = previous || t('Copy command') }, 1600)
+    const label = $('#copy-linux-label')
+    const setLabel = (text) => { if (label) label.textContent = text; else btn.textContent = text }
+    setLabel(t(copied ? 'Copied' : 'Copy'))
+    setTimeout(() => setLabel(t('Copy')), 1600)
   }
 })
 window.addEventListener('resize', renderChart)

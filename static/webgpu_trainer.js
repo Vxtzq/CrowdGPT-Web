@@ -47,14 +47,25 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   let stepStartedAt = 0
   let generation = 0
   const pendingOptimizers = []
-  const disposeOptimizer = (opt) => {
+  const disposeOptimizer = async (opt, report = false) => {
     if (!opt || typeof opt.destroy !== 'function') return
+    const before = Number(gpu.vramUsedGb || 0)
     const queue = kernels?.device?.queue
     if (queue && typeof queue.onSubmittedWorkDone === 'function') {
-      queue.onSubmittedWorkDone().then(() => { try { opt.destroy() } catch {} }).catch(() => {})
-    } else {
-      try { opt.destroy() } catch {}
+      try { await queue.onSubmittedWorkDone() } catch {}
     }
+    try { opt.destroy() } catch {}
+    if (!report) return
+    const used = Number(gpu.vramUsedGb || 0)
+    const freed = Math.max(0, before - used)
+    const message = freed >= 0.005
+      ? (window.CrowdGPTI18N
+          ? window.CrowdGPTI18N.t('Reset freed {gb} GB of VRAM.', { gb: freed.toFixed(2) })
+          : `Reset freed ${freed.toFixed(2)} GB of VRAM.`)
+      : (window.CrowdGPTI18N
+          ? window.CrowdGPTI18N.t('Reset done; optimizer buffers were already free.')
+          : 'Reset done; optimizer buffers were already free.')
+    window.CrowdGPTBrowserTrainer?.update({ vram: used, log: message })
   }
   const yieldUi = () => {
     if (document.visibilityState !== 'visible') return Promise.resolve()
@@ -220,7 +231,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       console.error('WebGPU training failed:', e)
     } finally {
       state.busy = false
-      while (pendingOptimizers.length) disposeOptimizer(pendingOptimizers.shift())
+      while (pendingOptimizers.length) disposeOptimizer(pendingOptimizers.shift(), true)
     }
     if (completed) {
       state.running = false
@@ -244,7 +255,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       if (state.running) return
       while (state.busy) await new Promise(resolve => setTimeout(resolve, 50))
       if (state.running) return
-      if (state.step >= state.totalSteps) this.reset()
+      if (state.step >= state.totalSteps) await this.reset()
       state.running = true
       state.paused = false
       if (!state.startedAt) state.startedAt = performance.now()
@@ -307,7 +318,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       })
       return loop()
     },
-    reset() {
+    async reset() {
       generation += 1
       state.running = false
       state.paused = false
@@ -322,10 +333,17 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       state.lastLoss = null
       state.tokensProcessed = 0
       state.uploaded = false
+      let disposal = Promise.resolve()
       if (optimizer) {
-        if (state.busy) pendingOptimizers.push(optimizer)
-        else disposeOptimizer(optimizer)
+        const opt = optimizer
         optimizer = null
+        if (state.busy) pendingOptimizers.push(opt)
+        else disposal = disposeOptimizer(opt, true)
+      } else if (!state.busy) {
+        const message = window.CrowdGPTI18N
+          ? window.CrowdGPTI18N.t('Reset done; optimizer buffers were already free.')
+          : 'Reset done; optimizer buffers were already free.'
+        window.CrowdGPTBrowserTrainer?.update({ log: message })
       }
       window.CrowdGPTBrowserTrainer?.state &&
         window.CrowdGPTBrowserTrainer.update({
@@ -340,6 +358,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           points: [],
           vram: Number(gpu.vramUsedGb || 0),
         })
+      await disposal
     },
   }
 }

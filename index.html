@@ -9,7 +9,7 @@
 <link rel="icon" type="image/svg+xml" href="static/icon.svg">
 <script>try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch{}</script>
 <link rel="stylesheet" href="static/site.css">
-<link rel="stylesheet" href="static/train.css?v=20261222-14">
+<link rel="stylesheet" href="static/train.css?v=20261222-15">
 </head>
 <body class="train-page">
 <header class="top tr-top">
@@ -107,6 +107,7 @@
 </section>
 
 <div class="tr-grid">
+<div class="tr-main">
 <section class="card tr-card tr-run" aria-labelledby="run-title">
 <div class="tr-run-head">
 <div>
@@ -144,6 +145,26 @@
 </div>
 </section>
 
+<section class="card tr-card tr-data" aria-labelledby="data-title">
+<div class="tr-panel-head">
+<h3 id="data-title" data-i18n="Task & data">Task &amp; data</h3>
+<span class="tr-mini" id="data-state">Idle</span>
+</div>
+<dl class="tr-device-list">
+<div><dt data-i18n="Coordinator">Coordinator</dt><dd id="data-pool">Not connected</dd></div>
+<div><dt data-i18n="Task">Task</dt><dd id="data-task">None</dd></div>
+<div><dt data-i18n="Dataset">Dataset</dt><dd id="data-dataset">Not loaded</dd></div>
+<div><dt data-i18n="Weights">Weights</dt><dd id="data-weights">Not loaded</dd></div>
+<div><dt data-i18n="Account">Account</dt><dd><span id="data-account">Not signed in</span><button class="tr-linkbtn" id="btn-signin" type="button" hidden>Switch</button></dd></div>
+</dl>
+<div class="tr-data-progress">
+<div class="tr-row-label"><span id="data-progress-label">Download</span><span id="data-progress-pct">0%</span></div>
+<div class="tr-track tr-track-slim"><i id="data-progress-fill"></i></div>
+</div>
+<p class="tr-small" data-i18n="Start training fetches a task, waits for a WebGPU slot, downloads the dataset slice and base weights, then trains.">Start training fetches a task, waits for a WebGPU slot, downloads the dataset slice and base weights, then trains.</p>
+</section>
+</div>
+
 <aside class="tr-side">
 <section class="card tr-card tr-predictions" aria-labelledby="pred-title">
 <div class="tr-panel-head">
@@ -166,7 +187,6 @@
 <span class="tr-mini" id="device-state">Waiting</span>
 </div>
 <dl class="tr-device-list">
-<div><dt data-i18n="Requires">Requires</dt><dd data-i18n="8 GB VRAM">8 GB VRAM</dd></div>
 <div><dt data-i18n="Backend">Backend</dt><dd>WebGPU</dd></div>
 <div><dt data-i18n="Adapter">Adapter</dt><dd id="device-adapter" data-i18n="Not connected">Not connected</dd></div>
 <div><dt data-i18n="VRAM budget">VRAM budget</dt><dd><select id="vram-mode" class="tr-mini-select" aria-label="VRAM budget" data-i18n-aria-label="VRAM budget"><option value="6">6 GB</option><option value="8">8 GB</option><option value="10">10 GB</option><option value="12">12 GB</option></select></dd></div>
@@ -179,29 +199,10 @@
 </div>
 </section>
 
-<section class="card tr-card tr-data" aria-labelledby="data-title">
-<div class="tr-panel-head">
-<h3 id="data-title" data-i18n="Task & data">Task &amp; data</h3>
-<span class="tr-mini" id="data-state">Idle</span>
-</div>
-<dl class="tr-device-list">
-<div><dt data-i18n="Coordinator">Coordinator</dt><dd id="data-pool">Not connected</dd></div>
-<div><dt data-i18n="Task">Task</dt><dd id="data-task">None</dd></div>
-<div><dt data-i18n="Dataset">Dataset</dt><dd id="data-dataset">Not loaded</dd></div>
-<div><dt data-i18n="Weights">Weights</dt><dd id="data-weights">Not loaded</dd></div>
-<div><dt data-i18n="Account">Account</dt><dd><span id="data-account">Not signed in</span><button class="tr-linkbtn" id="btn-signin" type="button" hidden>Switch</button></dd></div>
-</dl>
-<div class="tr-data-progress">
-<div class="tr-row-label"><span id="data-progress-label">Download</span><span id="data-progress-pct">0%</span></div>
-<div class="tr-track tr-track-slim"><i id="data-progress-fill"></i></div>
-</div>
-<p class="tr-small" data-i18n="Start training fetches a task, waits for a WebGPU slot, downloads the dataset slice and base weights, then trains.">Start training fetches a task, waits for a WebGPU slot, downloads the dataset slice and base weights, then trains.</p>
-</section>
-
 <section class="card tr-card tr-activity" aria-labelledby="activity-title">
 <div class="tr-panel-head"><h3 id="activity-title" data-i18n="Activity">Activity</h3></div>
 <ul class="tr-log" id="activity">
-<li><time>now</time><span data-i18n="Browser trainer loaded (build 20261222-14).">Browser trainer loaded (build 20261222-14).</span></li>
+<li><time>now</time><span data-i18n="Browser trainer loaded (build 20261222-15).">Browser trainer loaded (build 20261222-15).</span></li>
 <li><time>now</time><span data-i18n="WebGPU backend not connected.">WebGPU backend not connected.</span></li>
 </ul>
 </section>
@@ -211,19 +212,31 @@
 
 <footer class="tr-foot tr-foot-global">
 <a href="https://www.crowdgpt.net/" data-i18n="← Back to CrowdGPT">← Back to CrowdGPT</a>
-<span data-i18n="Build 20261222-14. Free software under GPL-3.0. No cookies, no uploads.">Build 20261222-14. Free software under GPL-3.0. No cookies, no uploads.</span>
+<span data-i18n="Build 20261222-15. Free software under GPL-3.0. No cookies, no uploads.">Build 20261222-15. Free software under GPL-3.0. No cookies, no uploads.</span>
 </footer>
-<script src="static/i18n.js?v=20261222-14"></script>
-<script src="static/webgpu_backend.js?v=20261222-14"></script>
-<script src="static/webgpu_kernels.js?v=20261222-14"></script>
-<script src="static/webgpu_model.js?v=20261222-14"></script>
-<script src="static/webgpu_forward.js?v=20261222-14"></script>
-<script src="static/webgpu_backward.js?v=20261222-14"></script>
-<script src="static/webgpu_delta.js?v=20261222-14"></script>
-<script src="static/webgpu_optimizer.js?v=20261222-14"></script>
-<script src="static/webgpu_tokenizer.js?v=20261222-14"></script>
-<script src="static/webgpu_trainer.js?v=20261222-14"></script>
-<script src="static/browser_client.js?v=20261222-14"></script>
-<script src="static/train.js?v=20261222-14"></script>
+<div id="crash-modal" class="tr-modal" hidden>
+<div class="card tr-modal-card" role="dialog" aria-modal="true" aria-labelledby="crash-title">
+<p class="tr-kicker" data-i18n="Training stopped">Training stopped</p>
+<h2 id="crash-title" data-i18n="Uh-oh, your machine doesn't seem powerful enough for the CrowdGPT browser trainer.">Uh-oh, your machine doesn't seem powerful enough for the CrowdGPT browser trainer.</h2>
+<p class="tr-modal-text" data-i18n="Make sure your GPU has at least 8 GB of VRAM. If it keeps crashing, use the desktop app.">Make sure your GPU has at least 8 GB of VRAM. If it keeps crashing, use the desktop app.</p>
+<p class="tr-modal-detail" id="crash-detail" hidden></p>
+<div class="tr-modal-actions">
+<a class="press" href="https://www.crowdgpt.net/install/" data-i18n="Download the app">Download the app</a>
+<button class="plain-button" id="crash-close" type="button" data-i18n="Close">Close</button>
+</div>
+</div>
+</div>
+<script src="static/i18n.js?v=20261222-15"></script>
+<script src="static/webgpu_backend.js?v=20261222-15"></script>
+<script src="static/webgpu_kernels.js?v=20261222-15"></script>
+<script src="static/webgpu_model.js?v=20261222-15"></script>
+<script src="static/webgpu_forward.js?v=20261222-15"></script>
+<script src="static/webgpu_backward.js?v=20261222-15"></script>
+<script src="static/webgpu_delta.js?v=20261222-15"></script>
+<script src="static/webgpu_optimizer.js?v=20261222-15"></script>
+<script src="static/webgpu_tokenizer.js?v=20261222-15"></script>
+<script src="static/webgpu_trainer.js?v=20261222-15"></script>
+<script src="static/browser_client.js?v=20261222-15"></script>
+<script src="static/train.js?v=20261222-15"></script>
 </body>
 </html>

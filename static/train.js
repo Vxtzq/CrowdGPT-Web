@@ -69,9 +69,29 @@ window.addEventListener('unhandledrejection', ev => {
   if (e?.name === 'AbortError') return
   log(t('Error: {message}', { message: errorText(e) }))
 })
+function showCrashModal(detail = '') {
+  const modal = $('#crash-modal')
+  if (!modal) return
+  const detailEl = $('#crash-detail')
+  if (detailEl) {
+    detailEl.textContent = detail ? String(detail) : ''
+    detailEl.hidden = !detail
+  }
+  modal.hidden = false
+  $('#crash-close')?.focus()
+}
+function hideCrashModal() {
+  const modal = $('#crash-modal')
+  if (modal) modal.hidden = true
+}
 window.addEventListener('crowdgpt-gpu-lost', ev => {
-  log(t('GPU device lost: {reason}', { reason: ev?.detail?.message || t('unknown reason') }))
+  const reason = ev?.detail?.message || t('unknown reason')
+  log(t('GPU device lost: {reason}', { reason }))
   window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
+  showCrashModal(reason)
+})
+window.addEventListener('crowdgpt-training-failed', ev => {
+  showCrashModal(ev?.detail?.message || '')
 })
 function log(message) {
   const list = $('#activity')
@@ -674,7 +694,7 @@ async function startPrepare() {
       log(t('Weights loaded into WebGPU buffers (bf16 packed).'))
     }
     if (window.CrowdGPTWebGPUTrainer && g.weights) {
-      const trainer = window.CrowdGPTWebGPUTrainer.createTrainer({ gpu: g, weights: g.weights, dataset: ds, meta: md, client, opts: { vramBudgetGb: loadVramBudget() } })
+      const trainer = window.CrowdGPTWebGPUTrainer.createTrainer({ gpu: g, weights: g.weights, dataset: ds, meta: md, client, opts: { getVramBudgetGb: loadVramBudget, vramBudgetGb: loadVramBudget() } })
       window.CrowdGPTBrowserTrainer.attachBackend(trainer)
       readyTrainer = trainer
     }
@@ -689,15 +709,19 @@ async function startPrepare() {
       log(t('Task preparation stopped.'))
       resetDataCard()
     } else {
-      log(t('Task preparation failed: {message}', { message: errorText(e) }))
+      const message = errorText(e)
+      log(t('Task preparation failed: {message}', { message }))
       setDataState('Error')
+      if (/out of memory|device lost|WebGPU|buffer size|createBuffer/i.test(message)) showCrashModal(message)
     }
   } finally {
     if (liveController === ctrl) liveController = null
     if (readyTrainer) {
       Promise.resolve(readyTrainer.start()).catch(e => {
-        log(t('Training failed: {message}', { message: errorText(e) }))
+        const message = errorText(e)
+        log(t('Training failed: {message}', { message }))
         window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
+        showCrashModal(message)
       })
     } else if (startBtn) {
       startBtn.disabled = false
@@ -777,9 +801,12 @@ function initVramBudget() {
   sel.addEventListener('change', () => {
     const gb = Number(sel.value) || 8
     try { localStorage.setItem('crowdgpt_vram_budget', String(gb)) } catch {}
-    log(t('VRAM budget set to {gb} GB for the next task.', { gb }))
+    log(t('VRAM budget set to {gb} GB; applied on the next step.', { gb }))
   })
 }
+$('#crash-close')?.addEventListener('click', hideCrashModal)
+$('#crash-modal')?.addEventListener('click', e => { if (e.target === e.currentTarget) hideCrashModal() })
+window.addEventListener('keydown', e => { if (e.key === 'Escape') hideCrashModal() })
 for (const btn of document.querySelectorAll('[data-theme-choice]')) {
   btn.addEventListener('click', () => setTheme(btn.dataset.themeChoice))
 }

@@ -23,9 +23,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   const deviceCapMb = Number.isFinite(limitBytes) ? Math.max(64, Math.floor(limitBytes * 0.9 / 1048576)) : 1024
   const chunkMb = Math.min(1024, deviceCapMb, Math.max(64, Math.round((Number(gpu.vramTotal || 12) - 7.67) * 240)))
   const chunkBytes = Number(opts.chunkBytes || chunkMb * 1024 * 1024)
-  const vramBudgetGb = Number(opts.vramBudgetGb || 8)
-  const logitsBudgetBytes = Math.max(0, (vramBudgetGb - 6.4) * 1073741824)
-  const cacheLogits = opts.logitsCache != null ? Boolean(opts.logitsCache) : vramBudgetGb > 6
+  const getVramBudgetGb = () => {
+    if (typeof opts.getVramBudgetGb === 'function') return Number(opts.getVramBudgetGb()) || 8
+    return Number(opts.vramBudgetGb || 8)
+  }
   const state = {
     running: false,
     paused: false,
@@ -123,6 +124,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       const text = window.CrowdGPTI18N ? window.CrowdGPTI18N.t(key) : key
       window.CrowdGPTBrowserTrainer?.update({ log: text })
     }
+    const vramBudgetGb = getVramBudgetGb()
+    const logitsBudgetBytes = Math.max(0, (vramBudgetGb - 6.4) * 1073741824)
+    const cacheLogits = opts.logitsCache != null ? Boolean(opts.logitsCache) : vramBudgetGb > 6
     const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
       config, batch: currentBatch, seq: currentSeq, inputIds, targets,
       returnCache: true, yield: yieldUi, capturePredictions: true, chunkBytes,
@@ -228,6 +232,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       state.running = false
       window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
       window.CrowdGPTBrowserTrainer?.update({ log: `Training failed: ${e.message}` })
+      window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: e.message || String(e) } }))
       console.error('WebGPU training failed:', e)
     } finally {
       state.busy = false

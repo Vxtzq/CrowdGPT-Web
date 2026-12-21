@@ -46,6 +46,16 @@
 .tr-link:hover{background:var(--yellow);color:var(--dark)}
 .tr-foot-global{width:min(100%,var(--tr-max));margin:0 auto;padding:18px clamp(18px,2.6vw,40px) 30px}
 
+.tr-modal{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:20px;background:rgba(0,0,0,.45);backdrop-filter:blur(2px)}
+.tr-modal[hidden]{display:none}
+.tr-modal-card{width:min(560px,100%);padding:clamp(24px,3vw,36px);border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,.28)}
+.tr-modal-card .tr-kicker{margin-bottom:8px}
+.tr-modal-card h2{font-size:clamp(24px,2.6vw,32px);line-height:1.15;margin:0}
+.tr-modal-text{margin:14px 0 0;font-size:16px;line-height:1.5;color:var(--soft)}
+.tr-modal-detail{margin:14px 0 0;padding:10px 12px;border-inline-start:3px solid var(--yellow);border-radius:4px;background:var(--wash);font:13px/1.45 var(--mono);color:var(--ink);word-break:break-word}
+.tr-modal-actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:22px}
+.tr-modal-actions .press{display:inline-flex;align-items:center;min-height:46px;padding:0 18px;text-decoration:none}
+
 .tr-unsupported{display:grid;place-items:center;min-height:60vh;padding:20px 0}
 #webgpu-unsupported .tr-card{max-width:760px;padding:clamp(28px,3vw,44px);text-align:center}
 #webgpu-unsupported h1{font-size:clamp(28px,3.2vw,44px);line-height:1.15;margin:0 0 16px}
@@ -53,6 +63,7 @@
 #webgpu-unsupported .press{display:inline-flex;align-items:center;text-decoration:none}
 
 .tr-grid{display:grid;grid-template-columns:minmax(0,2.15fr) minmax(340px,.85fr);gap:24px;align-items:start}
+.tr-main{display:grid;gap:24px;min-width:0;align-items:start}
 .tr-card{background:var(--paper);border:1px solid var(--rule);border-radius:12px;padding:clamp(20px,1.8vw,28px)}
 .tr-run{padding-bottom:26px}
 .tr-run-head,.tr-panel-head,.tr-chart-head{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
@@ -179,6 +190,8 @@
 .tr-metrics>div:nth-child(n+3){border-top:1px solid var(--rule)}
 .tr-side{grid-template-columns:1fr}
 .tr-chart,.tr-chart svg{min-height:200px;height:200px}
+.tr-modal-actions{flex-direction:column;align-items:stretch}
+.tr-modal-actions .press,.tr-modal-actions .plain-button{justify-content:center;min-height:46px}
 .tr-status{min-height:31px;padding:0 10px;font-size:12px}
 }
 @media(prefers-reduced-motion:reduce){

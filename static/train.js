@@ -89,7 +89,6 @@ function log(message) {
 function setStatus(status) {
   state.status = status
   $('#run-title').textContent = t(TASK_TITLE_KEYS[status] || status)
-  $('.tr-backend-note').dataset.state = status
   const start = $('#btn-start')
   const pause = $('#btn-pause')
   const reset = $('#btn-reset')

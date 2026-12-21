@@ -19,12 +19,9 @@
 .tr-kicker{margin:0 0 8px;font:600 12px/1.3 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--both)}
 .tr-intro h1{font-size:clamp(36px,4vw,58px)}
 .tr-lead{max-width:44em;margin:12px 0 0;font-size:clamp(16px,1.2vw,19px);line-height:1.5;color:var(--soft)}
-.tr-backend-note{display:flex;align-items:flex-start;gap:12px;flex:0 0 310px;padding:15px 17px;border:1px solid var(--rule);border-radius:10px;background:var(--wash);font-size:14px;line-height:1.4}
+.tr-backend-note{display:flex;align-items:flex-start;flex:0 0 310px;padding:15px 17px;border:1px solid var(--rule);border-radius:10px;background:var(--wash);font-size:14px;line-height:1.4}
 .tr-backend-note strong{display:block;font-size:15px;margin-bottom:2px}
 .tr-backend-note span:last-child{color:var(--soft)}
-.tr-dot{flex:none;width:9px;height:9px;margin-top:5px;border-radius:50%;background:var(--soft)}
-.tr-backend-note[data-state=running] .tr-dot{background:var(--both);box-shadow:0 0 0 4px light-dark(#0086001c,#2e9e4a2e)}
-.tr-backend-note[data-state=paused] .tr-dot{background:var(--yellow)}
 
 .tr-shell[hidden],.tr-login-view[hidden],.tr-unsupported[hidden],.tr-intro[hidden],.tr-grid[hidden],.tr-foot[hidden]{display:none}
 .tr-login-view{display:grid;place-items:center;min-height:calc(100vh - 190px);padding:clamp(24px,4vw,56px) clamp(18px,4vw,40px)}

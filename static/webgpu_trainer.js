@@ -53,21 +53,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       try { opt.destroy() } catch {}
     }
   }
-  const yieldUi = () => new Promise(resolve => {
-    let settled = false
-    const finish = () => {
-      if (settled) return
-      settled = true
-      resolve()
-    }
-    const timer = setTimeout(finish, 50)
-    if (typeof requestAnimationFrame === 'function' && document.visibilityState === 'visible') {
-      requestAnimationFrame(() => { clearTimeout(timer); finish() })
-    } else {
-      clearTimeout(timer)
-      setTimeout(finish, 0)
-    }
-  })
+  const yieldUi = () => {
+    if (document.visibilityState !== 'visible') return Promise.resolve()
+    return new Promise(resolve => setTimeout(resolve, 0))
+  }
 
   const snapshot = (extra = {}) => ({
     status: state.running ? (state.paused ? 'paused' : 'running') : 'idle',
@@ -115,13 +104,20 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         : `Training step 1 started (${tokens} tokens).`
       window.CrowdGPTBrowserTrainer?.update({ log: started })
     }
+    const phaseLog = (key) => {
+      if (state.step !== 0) return
+      const text = window.CrowdGPTI18N ? window.CrowdGPTI18N.t(key) : key
+      window.CrowdGPTBrowserTrainer?.update({ log: text })
+    }
     const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
       config, batch: currentBatch, seq: currentSeq, inputIds, targets,
       returnCache: true, yield: yieldUi, capturePredictions: true, chunkBytes,
     })
+    phaseLog('Forward pass done; starting backward.')
     const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
       config, yield: yieldUi, chunkBytes,
     })
+    phaseLog('Backward pass done; updating weights.')
     await opt.step(b.grads, b.wteRows, b.engramRows, { config, lr, yield: yieldUi })
     if (myGeneration !== generation) return { cancelled: true }
     const dt = Math.max(1e-3, (performance.now() - t0) / 1000)

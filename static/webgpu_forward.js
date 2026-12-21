@@ -154,7 +154,12 @@ async function forward(kernels, weights, opts = {}) {
   const take = (t) => { alive.delete(t); return t }
   const release = (t) => { if (t && alive.delete(t)) t.destroy() }
   const cache = opts.returnCache
-    ? { batch, seq, tokens, ids: Array.from(ids), targets: Array.from(targets), layers: [], lmLogits: opts.cacheLogits ? [] : null }
+    ? {
+        batch, seq, tokens, ids: Array.from(ids), targets: Array.from(targets), layers: [],
+        lmLogits: opts.cacheLogits ? [] : null,
+        logitsBudgetBytes: Number(opts.logitsBudgetBytes ?? Infinity),
+        logitsCachedBytes: 0,
+      }
     : null
 
   let cos = null
@@ -246,7 +251,15 @@ async function forward(kernels, weights, opts = {}) {
             probability: Math.exp(t.value - maxVal) / denom,
           }))
         }
-        if (cache && cache.lmLogits) cache.lmLogits.push(take(logitsChunk))
+        if (cache && cache.lmLogits) {
+          const chunkLogitsBytes = Number(logitsChunk.buffer?.size || n * vocab * 4)
+          if (cache.logitsCachedBytes + chunkLogitsBytes <= cache.logitsBudgetBytes) {
+            cache.lmLogits.push(take(logitsChunk))
+            cache.logitsCachedBytes += chunkLogitsBytes
+          } else {
+            cache.lmLogits.push(null)
+          }
+        }
         release(logitsChunk); release(targetChunk); release(lossChunk)
         if (opts.yield) await opts.yield()
       }

@@ -674,7 +674,7 @@ async function startPrepare() {
       log(t('Weights loaded into WebGPU buffers (bf16 packed).'))
     }
     if (window.CrowdGPTWebGPUTrainer && g.weights) {
-      const trainer = window.CrowdGPTWebGPUTrainer.createTrainer({ gpu: g, weights: g.weights, dataset: ds, meta: md, client, opts: { logitsCache: loadVramMode() === 'high' } })
+      const trainer = window.CrowdGPTWebGPUTrainer.createTrainer({ gpu: g, weights: g.weights, dataset: ds, meta: md, client, opts: { vramBudgetGb: loadVramBudget() } })
       window.CrowdGPTBrowserTrainer.attachBackend(trainer)
       readyTrainer = trainer
     }
@@ -763,17 +763,21 @@ function initLanguage() {
     })
   }
 }
-function loadVramMode() {
-  try { return localStorage.getItem('crowdgpt_vram_mode') === 'high' ? 'high' : 'standard' } catch { return 'standard' }
+function loadVramBudget() {
+  try {
+    const saved = Number(localStorage.getItem('crowdgpt_vram_budget') || 0)
+    if ([6, 8, 10, 12].includes(saved)) return saved
+    return localStorage.getItem('crowdgpt_vram_mode') === 'high' ? 12 : 8
+  } catch { return 8 }
 }
-function initVramMode() {
+function initVramBudget() {
   const sel = $('#vram-mode')
   if (!sel) return
-  sel.value = loadVramMode()
+  sel.value = String(loadVramBudget())
   sel.addEventListener('change', () => {
-    const mode = sel.value === 'high' ? 'high' : 'standard'
-    try { localStorage.setItem('crowdgpt_vram_mode', mode) } catch {}
-    log(t(mode === 'high' ? 'High VRAM mode enabled for the next task.' : 'Standard VRAM mode enabled for the next task.'))
+    const gb = Number(sel.value) || 8
+    try { localStorage.setItem('crowdgpt_vram_budget', String(gb)) } catch {}
+    log(t('VRAM budget set to {gb} GB for the next task.', { gb }))
   })
 }
 for (const btn of document.querySelectorAll('[data-theme-choice]')) {
@@ -806,7 +810,7 @@ if ('ResizeObserver' in window) new ResizeObserver(renderChart).observe($('#loss
 initTheme()
 initLanguage()
 initAuth()
-initVramMode()
+initVramBudget()
 refreshLanguageUi()
 refreshAccount()
 initWebGPU()

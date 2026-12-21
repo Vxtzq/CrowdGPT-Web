@@ -75,12 +75,14 @@
 .tr-track-slim{height:6px}
 
 .tr-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:20px 0 0;border-block:1px solid var(--rule)}
-.tr-metrics>div{padding:14px 18px 13px}
+.tr-metrics>div{min-width:0;padding:14px 18px 13px}
 .tr-metrics>div:first-child{padding-inline-start:0}
 .tr-metrics>div+div{border-inline-start:1px solid var(--rule)}
 .tr-metrics dt{font-size:14px;color:var(--soft);margin-bottom:6px}
-.tr-metrics dd{margin:0;display:flex;align-items:baseline;gap:6px;font:400 clamp(28px,2.8vw,42px)/1.05 var(--mono);font-variant-numeric:tabular-nums}
-.tr-metrics dd small{font:400 14px/1 var(--text);color:var(--soft)}
+.tr-metrics dd{margin:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;min-width:0;font:400 clamp(24px,2.35vw,40px)/1.05 var(--mono);font-variant-numeric:tabular-nums}
+.tr-metrics dd span{min-width:0;overflow-wrap:anywhere}
+.tr-metrics dd small{flex:0 0 auto;font:400 14px/1 var(--text);color:var(--soft)}
+#metric-tokens{font-size:.9em}
 
 .tr-chart-block{margin-top:18px}
 .tr-chart-head{align-items:baseline;margin-bottom:10px}

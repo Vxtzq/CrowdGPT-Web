@@ -23,7 +23,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   const deviceCapMb = Number.isFinite(limitBytes) ? Math.max(64, Math.floor(limitBytes * 0.9 / 1048576)) : 1024
   const chunkMb = Math.min(1024, deviceCapMb, Math.max(64, Math.round((Number(gpu.vramTotal || 12) - 7.67) * 240)))
   const chunkBytes = Number(opts.chunkBytes || chunkMb * 1024 * 1024)
-  const cacheLogits = Boolean(opts.logitsCache)
+  const vramBudgetGb = Number(opts.vramBudgetGb || 8)
+  const logitsBudgetBytes = Math.max(0, (vramBudgetGb - 6.4) * 1073741824)
+  const cacheLogits = opts.logitsCache != null ? Boolean(opts.logitsCache) : vramBudgetGb > 6
   const state = {
     running: false,
     paused: false,
@@ -113,7 +115,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
       config, batch: currentBatch, seq: currentSeq, inputIds, targets,
       returnCache: true, yield: yieldUi, capturePredictions: true, chunkBytes,
-      cacheLogits,
+      cacheLogits, logitsBudgetBytes,
     })
     phaseLog('Forward pass done; starting backward.')
     const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {

@@ -513,6 +513,21 @@ class GpuWeightStore {
     const { GpuTensor } = window.CrowdGPTWebGPUKernels
     return new GpuTensor(this.kernels, this.segments[0].buffer, shape, 0)
   }
+  destroy() {
+    if (this._destroyed) return
+    this._destroyed = true
+    const seen = new Set()
+    const kill = (buf) => {
+      if (!buf || seen.has(buf)) return
+      seen.add(buf)
+      try { buf.destroy() } catch {}
+    }
+    if (this._paramMode) {
+      for (const entry of this.paramEntries.values()) kill(entry.buffer)
+    }
+    for (const seg of this.segments || []) kill(seg.buffer)
+    kill(this.buffer)
+  }
 }
 
 async function getCachedOrFetch(url, signal) {
@@ -598,17 +613,25 @@ async function loadWeightsFromUrls(kernels, opts = {}) {
     kernels, urls.model, layout, 'model weights', onProgress, opts.signal, opts.onRetry,
   )
   let engramStore = null
-  if (urls.engram) {
-    const engSegs = await loadOneWeightFile(
-      kernels, urls.engram, cfg.engramBuckets * engramDim(cfg) * 2, 'engram weights', onProgress, opts.signal, opts.onRetry,
-      { maxBufferBytes: opts.maxBufferBytes },
-    )
-    engramStore = new GpuWeightStore(kernels, engSegs, 'engram', cfg)
-  }
-  return {
-    model: new GpuWeightStore(kernels, modelParams, 'model', cfg),
-    engram: engramStore,
-    config: cfg,
+  try {
+    if (urls.engram) {
+      const engSegs = await loadOneWeightFile(
+        kernels, urls.engram, cfg.engramBuckets * engramDim(cfg) * 2, 'engram weights', onProgress, opts.signal, opts.onRetry,
+        { maxBufferBytes: opts.maxBufferBytes },
+      )
+      engramStore = new GpuWeightStore(kernels, engSegs, 'engram', cfg)
+    }
+    const model = new GpuWeightStore(kernels, modelParams, 'model', cfg)
+    const weights = { model, engram: engramStore, config: cfg }
+    weights.destroy = () => {
+      try { model.destroy() } catch {}
+      try { engramStore?.destroy() } catch {}
+    }
+    return weights
+  } catch (e) {
+    for (const entry of modelParams) { try { entry.buffer.destroy() } catch {} }
+    try { engramStore?.destroy() } catch {}
+    throw e
   }
 }
 

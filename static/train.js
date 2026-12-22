@@ -692,6 +692,11 @@ async function startPrepare() {
       ? t('{n} MB cached', { n: (w.totalBytes / 1048576).toFixed(0) })
       : t('Ready')
     if (window.CrowdGPTWebGPUModel) {
+      if (g.weights && typeof g.weights.destroy === 'function') {
+        try { window.CrowdGPTWebGPUForward?.clearNormCache?.(g.weights.model || g.weights) } catch {}
+        try { g.weights.destroy() } catch {}
+        g.weights = null
+      }
       setDataState('Loading')
       setDataProgress('model weights', 0, 1)
       const urls = {}

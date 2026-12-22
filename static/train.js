@@ -652,6 +652,25 @@ async function startPrepare() {
     if (total === 1 && client.token) {
       setAccount(signedInName || '', t('power solo'))
     }
+    if (window.CrowdGPTWebGPUModel) {
+      const cfg = CrowdGPTWebGPUModel.configFromMeta(md)
+      const layout = CrowdGPTWebGPUModel.parameterLayout(cfg)
+      let need = 0
+      for (const p of layout.params) need = Math.max(need, p.numel * 2)
+      if (cfg.engramBuckets > 0) need = Math.max(need, cfg.engramBuckets * CrowdGPTWebGPUModel.engramDim(cfg) * 2)
+      const maxBuf = Number(g.device?.limits?.maxBufferSize || 0)
+      const maxBind = Number(g.device?.limits?.maxStorageBufferBindingSize || 0)
+      const limit = Math.min(maxBuf || Infinity, maxBind || Infinity)
+      if (Number.isFinite(limit) && limit < need) {
+        const message = `This device's WebGPU buffer limit (${Math.floor(limit / 1048576)} MB) is too small for the CrowdGPT model (needs about ${Math.ceil(need / 1048576)} MB). Use a computer or the desktop app.`
+        log(message)
+        const detail = $('#unsupported-detail')
+        if (detail) detail.textContent = message
+        setDataState('Error')
+        showUnsupported()
+        return
+      }
+    }
     setDataState('Dataset')
     const ds = await CrowdGPTBrowserClient.downloadDataset(md, {
       signal: ctrl.signal,

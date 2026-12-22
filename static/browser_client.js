@@ -101,6 +101,9 @@ class Coordinator {
     const info = b.info || {}
     const gpu = String(info.description || info.device || b.name || 'WebGPU adapter')
       .replace(/\s+/g, ' ').trim()
+    let savedBudget = 0
+    try { savedBudget = Number(localStorage.getItem('crowdgpt_vram_budget') || 0) } catch {}
+    const reportedVram = Number(b.vramBudgetGb || savedBudget || b.vramTotal || 12)
     const h = {
       'X-Client-Backend': 'WEBGPU',
       'X-Client-Batch-Size': '2',
@@ -108,7 +111,7 @@ class Coordinator {
       'X-Client-Batch-Size-V17': '1',
       'X-Client-Batch-Size-Declared-V17': '1',
       'X-Client-Oom-Downscales': '0',
-      'X-Client-Vram-Gb': String(Number(b.vramTotal || 12).toFixed(2)),
+      'X-Client-Vram-Gb': String(reportedVram.toFixed(2)),
       'X-Client-Tokens-Per-Sec': String(Math.round(this.tokensPerSec || 0)),
       'X-Client-Tokens-Per-Sec-Fp32': String(Math.round(this.tokensPerSec || 0)),
       'X-Client-Gpu-Name': gpu,

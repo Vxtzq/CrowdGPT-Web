@@ -353,6 +353,7 @@ async function ensureGpu() {
   if (!window.CrowdGPTWebGPU) throw new Error(t('WebGPU backend script missing.'))
   if (!window.CrowdGPTWebGPUKernels) throw new Error(t('WebGPU kernels script missing.'))
   gpu = await window.CrowdGPTWebGPU.init()
+  gpu.vramBudgetGb = loadVramBudget()
   if (gpu.software) {
     throw new Error(t('WebGPU is using SwiftShader software rendering. Restart Chrome with --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan.'))
   }
@@ -832,6 +833,7 @@ function initVramBudget() {
   sel.addEventListener('change', () => {
     const gb = Number(sel.value) || 8
     try { localStorage.setItem('crowdgpt_vram_budget', String(gb)) } catch {}
+    if (gpu) gpu.vramBudgetGb = gb
     log(t('VRAM budget set to {gb} GB; applied on the next step.', { gb }))
   })
 }

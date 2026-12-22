@@ -22,11 +22,14 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   const maxBind = Number(gpu.device?.limits?.maxStorageBufferBindingSize || 0)
   const limitBytes = Math.min(maxBuf || Infinity, maxBind || Infinity)
   const deviceCapMb = Number.isFinite(limitBytes) ? Math.max(64, Math.floor(limitBytes * 0.9 / 1048576)) : 1024
-  const chunkMb = Math.min(1024, deviceCapMb, Math.max(64, Math.round((Number(gpu.vramTotal || 12) - 7.67) * 240)))
-  const chunkBytes = Number(opts.chunkBytes || chunkMb * 1024 * 1024)
   const getVramBudgetGb = () => {
     if (typeof opts.getVramBudgetGb === 'function') return Number(opts.getVramBudgetGb()) || 8
     return Number(opts.vramBudgetGb || 8)
+  }
+  const getChunkBytes = () => {
+    const budget = Math.min(Number(gpu.vramTotal || 12), getVramBudgetGb())
+    const chunkMb = Math.min(1024, deviceCapMb, Math.max(64, Math.round((budget - 7.67) * 240)))
+    return Number(opts.chunkBytes || chunkMb * 1024 * 1024)
   }
   const state = {
     running: false,
@@ -126,6 +129,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       window.CrowdGPTBrowserTrainer?.update({ log: text })
     }
     const vramBudgetGb = getVramBudgetGb()
+    const chunkBytes = getChunkBytes()
     const logitsBudgetBytes = Math.max(0, (vramBudgetGb - 6.4) * 1073741824)
     const cacheLogits = opts.logitsCache != null ? Boolean(opts.logitsCache) : vramBudgetGb > 6
     const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {

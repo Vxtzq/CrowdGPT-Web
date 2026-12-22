@@ -616,6 +616,7 @@ async function startPrepare() {
   const ctrl = new AbortController()
   liveController = ctrl
   let readyTrainer = null
+  let client = null
   $('#data-pool').textContent = t('Connecting…')
   $('#data-task').textContent = t('None')
   $('#data-dataset').textContent = t('Not loaded')
@@ -624,7 +625,7 @@ async function startPrepare() {
   setDataState('Matching')
   log(t('Connecting to the coordinator…'))
   try {
-    const client = new CrowdGPTBrowserClient.Coordinator({ backend: g })
+    client = new CrowdGPTBrowserClient.Coordinator({ backend: g })
     if (client.token) {
       client.me().then(me => { if (me?.username) setAccount(me.username) }).catch(() => {})
     } else {
@@ -647,6 +648,7 @@ async function startPrepare() {
     })
     if (ctrl.signal.aborted) return
     const task = String(md.taskId || 'assigned')
+    client.startHeartbeat(task)
     $('#data-task').textContent = task.length > 14 ? `${task.slice(0, 12)}…` : task
     const total = Number(md.shardConfig?.total || 2)
     $('#data-pool').textContent = total === 1 ? t('Solo (power)') : t('Pool {fill}/{size}', { fill: total, size: total })
@@ -737,6 +739,7 @@ async function startPrepare() {
       n: ds.windows.toLocaleString('en-US'),
     }))
   } catch (e) {
+    client?.stopHeartbeat?.()
     if (e.name === 'AbortError') {
       log(t('Task preparation stopped.'))
       resetDataCard()
@@ -751,13 +754,17 @@ async function startPrepare() {
     if (readyTrainer) {
       Promise.resolve(readyTrainer.start()).catch(e => {
         const message = errorText(e)
+        client?.stopHeartbeat?.()
         log(t('Training failed: {message}', { message }))
         window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
         showCrashModal(message)
       })
-    } else if (startBtn) {
-      startBtn.disabled = false
-      startBtn.textContent = t('Start training')
+    } else {
+      client?.stopHeartbeat?.()
+      if (startBtn) {
+        startBtn.disabled = false
+        startBtn.textContent = t('Start training')
+      }
     }
   }
 }

@@ -296,6 +296,34 @@ class Coordinator {
     return this._submitChunkedDelta(body, meta)
   }
 
+  startHeartbeat(taskId, opts = {}) {
+    this.stopHeartbeat()
+    const hb = { stopped: false, timer: 0, taskId: taskId || null }
+    this._heartbeat = hb
+    const interval = Math.max(5000, Number(opts.intervalMs || 15000))
+    const beat = async () => {
+      if (hb.stopped) return
+      try {
+        const qs = hb.taskId ? `?taskId=${encodeURIComponent(hb.taskId)}` : ''
+        const r = await fetch(`${this.server}/fl/heartbeat${qs}`, { headers: this.headers() })
+        if (!r.ok) return
+        const j = await r.json().catch(() => ({}))
+        if (j.status === 'blocked') opts.onBlocked?.()
+        else if (hb.taskId && j.task === 'gone') opts.onGone?.()
+      } catch {}
+    }
+    beat()
+    hb.timer = setInterval(beat, interval)
+  }
+
+  stopHeartbeat() {
+    const hb = this._heartbeat
+    if (!hb) return
+    hb.stopped = true
+    if (hb.timer) clearInterval(hb.timer)
+    this._heartbeat = null
+  }
+
   async pollTask(opts = {}) {
     const signal = opts.signal
     const intervalMs = opts.intervalMs || 3000

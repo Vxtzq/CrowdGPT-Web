@@ -236,6 +236,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       if (state.running && !state.paused && state.step >= state.totalSteps) completed = true
     } catch (e) {
       state.running = false
+      client?.stopHeartbeat?.()
       window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
       window.CrowdGPTBrowserTrainer?.update({ log: `Training failed: ${e.message}` })
       window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: e.message || String(e) } }))
@@ -256,6 +257,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         log: 'WebGPU training task complete.',
       })
       await uploadDelta()
+      client?.stopHeartbeat?.()
     }
   }
 
@@ -335,6 +337,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       generation += 1
       state.running = false
       state.paused = false
+      client?.stopHeartbeat?.()
       if (ticker) { clearInterval(ticker); ticker = 0 }
       stepStartedAt = 0
       state.step = 0

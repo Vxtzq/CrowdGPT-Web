@@ -284,7 +284,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         log: 'WebGPU training started.',
       })
       if (!tokenizer && window.CrowdGPTWebGPUTokenizer) {
-        window.CrowdGPTWebGPUTokenizer.load()
+        const isV17 = config.v17 || window.CrowdGPTWebGPUModel.isV17Config(config)
+        const tokUrl = isV17 ? window.CrowdGPTWebGPUTokenizer.TOKENIZER_URL_V17 : window.CrowdGPTWebGPUTokenizer.TOKENIZER_URL
+        window.CrowdGPTWebGPUTokenizer.load(tokUrl)
           .then(tok => { tokenizer = tok })
           .catch(e => console.warn('Tokenizer unavailable:', e))
       }

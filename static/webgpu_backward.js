@@ -22,13 +22,18 @@ async function normBackward(kernels, modelStore, name, x, dy, rows, dim) {
 }
 
 function destroyCache(cache) {
+  if (!cache) return
   const seen = new Set()
   const kill = (t) => {
     if (!t || seen.has(t)) return
     seen.add(t)
-    if (t.buffer && typeof t.buffer.destroy === 'function') t.destroy()
+    if (t._owner) return
+    if (t.buffer && typeof t.buffer.destroy === 'function') { try { t.destroy() } catch {} }
   }
+  for (const t of cache._alive || []) kill(t)
+  for (const t of cache.loop_xprev || []) kill(t)
   kill(cache.cos); kill(cache.sin); kill(cache.preFinal); kill(cache.finalHidden)
+  kill(cache.idsTensor); kill(cache.v0); kill(cache.x_entry)
   for (const t of cache.lmLogits || []) kill(t)
   for (const lc of cache.layers || []) {
     for (const k of Object.keys(lc)) kill(lc[k])
@@ -36,8 +41,14 @@ function destroyCache(cache) {
 }
 
 async function backward(kernels, weights, cache, opts = {}) {
-  const cfg = opts.config || window.CrowdGPTWebGPUModel?.CONFIG
+  const cfg = opts.config || window.CrowdGPTWebGPUModel?.configFromMeta(opts.meta) || window.CrowdGPTWebGPUModel?.CONFIG
   if (!cfg) throw new Error('CrowdGPT model config missing')
+  if (cfg.architecture === 'CrowdV17') {
+    if (!window.CrowdGPTWebGPUV17 || typeof window.CrowdGPTWebGPUV17.backward !== 'function') {
+      throw new Error('Crowd-v1.7 backward runtime is not loaded')
+    }
+    return window.CrowdGPTWebGPUV17.backward(kernels, weights, cache, { ...opts, config: cfg })
+  }
   const modelStore = weights.model || weights
   const engramStore = weights.engram || null
   const batch = cache.batch

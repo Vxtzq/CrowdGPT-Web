@@ -133,8 +133,9 @@ async function recomputeLayer(kernels, modelStore, cfg, x0, cos, sin, batch, seq
 }
 
 async function forward(kernels, weights, opts = {}) {
-  const cfg = opts.config || window.CrowdGPTWebGPUModel?.CONFIG
+  const cfg = opts.config || window.CrowdGPTWebGPUModel?.configFromMeta(opts.meta) || window.CrowdGPTWebGPUModel?.CONFIG
   if (!cfg) throw new Error('CrowdGPT model config missing')
+  if (cfg.architecture === 'CrowdV17' && window.CrowdGPTWebGPUV17) return window.CrowdGPTWebGPUV17.forward(kernels, weights, { ...opts, config: cfg })
   const batch = Number(opts.batch || 1)
   const seq = Number(opts.seq || 0)
   if (!Number.isInteger(batch) || batch <= 0) throw new Error('batch must be a positive integer')

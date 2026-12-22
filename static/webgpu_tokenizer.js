@@ -1,9 +1,12 @@
 /* Minimal Qwen/GPT byte-level BPE decoder for displaying browser trainer predictions. */
 {
 const TOKENIZER_URL = 'https://huggingface.co/Vxtzq/Crowd-v1.6/resolve/main/tokenizer.json'
+const TOKENIZER_URL_V17 = 'https://huggingface.co/CrowdGPT/Crowd-v1.7/resolve/main/tokenizer.json'
 const CACHE_NAME = 'crowdgpt-tokenizer-v1'
 let loading = null
+let loadingUrl = null
 let cached = null
+let cachedUrl = null
 
 function buildByteMap() {
   const bs = []
@@ -24,25 +27,26 @@ function buildByteMap() {
   return byCode
 }
 
-async function load() {
-  if (cached) return cached
-  if (loading) return loading
+async function load(url = TOKENIZER_URL) {
+  if (cached && cachedUrl === url) return cached
+  if (loading && loadingUrl === url) return loading
+  loadingUrl = url
   loading = (async () => {
     let response = null
     const canCache = (() => { try { return typeof caches !== 'undefined' && location.protocol !== 'file:' } catch { return false } })()
     try {
       if (canCache) {
         const cache = await caches.open(CACHE_NAME)
-        response = await cache.match(TOKENIZER_URL)
+        response = await cache.match(url)
       }
     } catch {}
     if (!response) {
-      response = await fetch(TOKENIZER_URL)
+      response = await fetch(url)
       if (!response.ok) throw new Error(`Tokenizer HTTP ${response.status}`)
       try {
         if (canCache) {
           const cache = await caches.open(CACHE_NAME)
-          await cache.put(TOKENIZER_URL, response.clone())
+          await cache.put(url, response.clone())
         }
       } catch {}
     }
@@ -65,9 +69,10 @@ async function load() {
       tokenText: (id) => tokenText(id),
       decodeIds: (ids) => decodeIds(ids),
     }
+    cachedUrl = url
     return cached
   })()
-  try { return await loading } finally { loading = null }
+  try { return await loading } finally { loading = null; loadingUrl = null }
 }
 
 function tokenBytes(tok, byteMap) {
@@ -116,5 +121,5 @@ function decodeIds(ids) {
   return chunks.join('')
 }
 
-window.CrowdGPTWebGPUTokenizer = { load, tokenText, decodeIds, TOKENIZER_URL }
+window.CrowdGPTWebGPUTokenizer = { load, tokenText, decodeIds, TOKENIZER_URL, TOKENIZER_URL_V17 }
 }

@@ -190,19 +190,28 @@ function buildSegmentSpecs(totalBytes, maxBytes, layout) {
   const limit = Math.max(4, Math.floor(maxBytes / 4) * 4)
   if (layout) {
     const segs = []
-    let start = 0
+    const params = layout.params
+    let segStart = 0
+    let startByte = params[0] ? params[0].offset * 2 : 0
     let used = 0
-    for (const p of layout.params) {
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i]
       const bytes = p.numel * 2
       if (bytes > limit) throw new Error(`parameter ${p.name} (${bytes} bytes) exceeds maxBufferSize ${limit}`)
       if (used > 0 && used + bytes > limit) {
-        segs.push({ startByte: start, endByte: start + used })
-        start = p.offset * 2
+        let j = i
+        while (j > segStart && (((params[j].offset - params[segStart].offset) * 2) % 4) !== 0) j--
+        if (j === segStart) j = i
+        segs.push({ startByte, endByte: params[j].offset * 2 })
+        segStart = j
+        i = j - 1
+        startByte = params[j].offset * 2
         used = 0
+        continue
       }
       used += bytes
     }
-    if (used > 0) segs.push({ startByte: start, endByte: start + used })
+    if (used > 0) segs.push({ startByte, endByte: startByte + used })
     if (segs.length && segs[segs.length - 1].endByte !== totalBytes) {
       throw new Error(`weight segment layout mismatch: ${segs[segs.length - 1].endByte} != ${totalBytes}`)
     }
@@ -220,7 +229,7 @@ async function streamSafetensorsToSegments(backend, response, specs, expectedByt
     startByte: spec.startByte,
     endByte: spec.endByte,
     buffer: device.createBuffer({
-      size: Math.max(4, spec.endByte - spec.startByte),
+      size: Math.max(4, Math.ceil((spec.endByte - spec.startByte) / 4) * 4),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       label: `${label}:${spec.startByte}`,
     }),
@@ -242,7 +251,9 @@ async function streamSafetensorsToSegments(backend, response, specs, expectedByt
         const seg = segments.find(s => abs >= s.startByte && abs < s.endByte)
         if (!seg) throw new Error(`${label}: write out of range at ${abs}`)
         const local = abs - seg.startByte
-        const take = Math.min(n - pos, seg.endByte - abs)
+        let take = Math.min(n - pos, seg.endByte - abs)
+        if (take % 4 !== 0) take -= take % 4
+        if (take <= 0) throw new Error(`${label}: unaligned weight segment boundary at ${abs}`)
         device.queue.writeBuffer(seg.buffer, local, data, pos, take)
         pos += take
         abs += take
@@ -282,7 +293,16 @@ async function streamSafetensorsToSegments(backend, response, specs, expectedByt
       onProgress?.({ phase: 'weights', loaded: written, total, label })
       if (written > total) throw new Error(`${label}: more bytes than expected`)
     }
-    if (carry.length) throw new Error(`${label}: trailing partial word`)
+    if (carry.length) {
+      const abs = written
+      const seg = segments.find(s => abs >= s.startByte && abs < s.endByte)
+      if (!seg) throw new Error(`${label}: trailing bytes out of range`)
+      const padded = new Uint8Array(4)
+      padded.set(carry)
+      device.queue.writeBuffer(seg.buffer, abs - seg.startByte, padded)
+      written += carry.length
+      carry = new Uint8Array(0)
+    }
     if (written !== total) throw new Error(`${label}: got ${written} bytes, expected ${total}`)
     return segments
   } catch (e) {
@@ -297,18 +317,151 @@ async function streamSafetensorsToBuffer(backend, response, expectedBytes, label
   return segs[0].buffer
 }
 
+async function streamSafetensorsToParamBuffers(backend, response, layout, expectedBytes, label, onProgress, signal) {
+  if (!response.body) throw new Error(`${label}: response body is not streamable`)
+  const device = backend.device
+  const total = expectedBytes
+  const maxBuf = Number(device?.limits?.maxBufferSize || 0)
+  const params = layout.params
+  const entries = []
+  const reader = response.body.getReader()
+
+  const feed = (bytes, state) => {
+    let pos = 0
+    while (pos < bytes.length) {
+      if (state.paramIdx >= params.length) throw new Error(`${label}: more bytes than expected`)
+      const p = params[state.paramIdx]
+      const entry = entries[state.paramIdx]
+      const paramBytes = p.numel * 2
+      const remaining = paramBytes - state.received
+      const take = Math.min(remaining, bytes.length - pos)
+      const part = bytes.subarray(pos, pos + take)
+      let off = 0
+      if (state.remainder.length) {
+        const need = 4 - state.remainder.length
+        if (part.length < need) {
+          state.remainder = concatBytes(state.remainder, part)
+          state.received += part.length
+          pos += take
+          continue
+        }
+        const word = new Uint8Array(4)
+        word.set(state.remainder)
+        word.set(part.subarray(0, need), state.remainder.length)
+        device.queue.writeBuffer(entry.buffer, state.gpuWritten, word)
+        state.gpuWritten += 4
+        off = need
+        state.remainder = new Uint8Array(0)
+      }
+      const left = part.length - off
+      const n4 = left - (left % 4)
+      if (n4 > 0) {
+        device.queue.writeBuffer(entry.buffer, state.gpuWritten, part.subarray(off, off + n4))
+        state.gpuWritten += n4
+        off += n4
+      }
+      if (off < part.length) state.remainder = part.slice(off)
+      state.received += take
+      pos += take
+      if (state.received === paramBytes) {
+        if (state.remainder.length) {
+          const padded = new Uint8Array(4)
+          padded.set(state.remainder)
+          device.queue.writeBuffer(entry.buffer, state.gpuWritten, padded)
+          state.gpuWritten += 4
+          state.remainder = new Uint8Array(0)
+        }
+        state.paramIdx += 1
+        state.received = 0
+        state.gpuWritten = 0
+      }
+    }
+    state.totalReceived += bytes.length
+  }
+
+  try {
+    for (const p of params) {
+      const byteLength = p.numel * 2
+      const size = Math.max(4, Math.ceil(byteLength / 4) * 4)
+      if (maxBuf > 0 && size > maxBuf) {
+        throw new Error(`${label}: parameter ${p.name} (${size} bytes) exceeds maxBufferSize ${maxBuf}`)
+      }
+      entries.push({
+        name: p.name,
+        shape: [...p.shape],
+        numel: p.numel,
+        buffer: device.createBuffer({
+          size,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+          label: `${label}:${p.name}`,
+        }),
+      })
+    }
+    const state = {
+      paramIdx: 0, received: 0, gpuWritten: 0,
+      remainder: new Uint8Array(0), totalReceived: 0,
+    }
+    let prefix = new Uint8Array(0)
+    let headerInfo = null
+    while (!headerInfo) {
+      const { done, value } = await reader.read()
+      if (value) prefix = concatBytes(prefix, value)
+      if (prefix.length >= 8) {
+        const headerLen = Number(new DataView(prefix.buffer, prefix.byteOffset, 8).getBigUint64(0, true))
+        if (headerLen > 4 * 1024 * 1024) throw new Error(`${label}: safetensors header too large`)
+        if (prefix.length >= 8 + headerLen) {
+          headerInfo = parseSafetensorsHeader(prefix)
+          const dataStart = headerInfo.dataStart + headerInfo.start
+          if (prefix.length > dataStart) feed(prefix.subarray(dataStart), state)
+          prefix = new Uint8Array(0)
+          break
+        }
+      }
+      if (done) throw new Error(`${label}: safetensors header truncated`)
+    }
+    if (headerInfo.dtype !== 'BF16') throw new Error(`${label}: expected BF16 safetensors, got ${headerInfo.dtype}`)
+    if (headerInfo.end - headerInfo.start !== expectedBytes) {
+      throw new Error(`${label}: tensor has ${headerInfo.end - headerInfo.start} bytes, expected ${expectedBytes}`)
+    }
+    onProgress?.({ phase: 'weights', loaded: state.totalReceived, total, label })
+    while (true) {
+      if (signal?.aborted) { try { await reader.cancel() } catch {} ; throw new DOMException('Aborted', 'AbortError') }
+      const { done, value } = await reader.read()
+      if (done) break
+      feed(value, state)
+      onProgress?.({ phase: 'weights', loaded: state.totalReceived, total, label })
+      if (state.totalReceived > total) throw new Error(`${label}: more bytes than expected`)
+    }
+    if (state.paramIdx !== params.length || state.totalReceived !== total) {
+      throw new Error(`${label}: got ${state.totalReceived} bytes, expected ${total}`)
+    }
+    return entries
+  } catch (e) {
+    for (const e2 of entries) { try { e2.buffer.destroy() } catch {} }
+    throw e
+  }
+}
+
 class GpuWeightStore {
   constructor(kernels, segments, role, config = CONFIG) {
     this.kernels = kernels
     this.role = role
     this.config = config
-    this.segments = segments.map(s => ({
-      buffer: s.buffer,
-      startElem: s.startByte / 2,
-      endElem: s.endByte / 2,
-    }))
-    this.buffer = this.segments.length === 1 ? this.segments[0].buffer : null
-    this.layout = role === 'model' ? parameterLayout(config) : null
+    this._paramMode = Boolean(role === 'model' && segments.length && segments[0] && segments[0].name)
+    if (this._paramMode) {
+      this.layout = parameterLayout(config)
+      this.paramEntries = new Map(segments.map(s => [s.name, s]))
+      this.segments = []
+      this.buffer = null
+    } else {
+      this.segments = segments.map(s => ({
+        buffer: s.buffer,
+        startElem: s.startByte / 2,
+        endElem: s.endByte / 2,
+      }))
+      this.buffer = this.segments.length === 1 ? this.segments[0].buffer : null
+      this.layout = role === 'model' ? parameterLayout(config) : null
+    }
   }
   resolveElemRange(start, count) {
     const end = start + count
@@ -317,6 +470,26 @@ class GpuWeightStore {
     return { buffer: seg.buffer, byteOffset: (start - seg.startElem) * 2 }
   }
   resolveByteRange(byteOffset, byteLength) {
+    if (this._paramMode) {
+      const startElem = byteOffset / 2
+      const endElem = startElem + byteLength / 2
+      const params = this.layout.params
+      let lo = 0, hi = params.length - 1
+      let found = null
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        const p = params[mid]
+        if (p.offset + p.numel <= startElem) lo = mid + 1
+        else if (p.offset > startElem) hi = mid - 1
+        else { found = p; break }
+      }
+      if (!found || endElem > found.offset + found.numel) {
+        throw new Error(`model byte range ${byteOffset}..${byteOffset + byteLength} crosses parameter boundaries`)
+      }
+      const entry = this.paramEntries.get(found.name)
+      if (!entry) throw new Error(`missing model parameter buffer: ${found.name}`)
+      return { buffer: entry.buffer, byteOffset: (startElem - found.offset) * 2 }
+    }
     const r = this.resolveElemRange(byteOffset / 2, byteLength / 2)
     return { buffer: r.buffer, byteOffset: r.byteOffset }
   }
@@ -324,6 +497,11 @@ class GpuWeightStore {
     if (this.role !== 'model') throw new Error('not a model weight store')
     const p = this.layout.byName.get(name)
     if (!p) throw new Error(`unknown model parameter: ${name}`)
+    if (this._paramMode) {
+      const entry = this.paramEntries.get(name)
+      const { GpuTensor } = window.CrowdGPTWebGPUKernels
+      return new GpuTensor(this.kernels, entry.buffer, p.shape, 0)
+    }
     const ref = this.resolveElemRange(p.offset, p.numel)
     const { GpuTensor } = window.CrowdGPTWebGPUKernels
     return new GpuTensor(this.kernels, ref.buffer, p.shape, ref.byteOffset)
@@ -389,15 +567,35 @@ async function loadOneWeightFile(kernels, url, expectedBytes, label, onProgress,
   throw lastErr || new Error(`${label} download failed`)
 }
 
+async function loadModelWeightFile(kernels, url, layout, label, onProgress, signal, onRetry) {
+  const backend = kernels.backend
+  let lastErr = null
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const resp = await getCachedOrFetch(url, signal)
+      return await streamSafetensorsToParamBuffers(
+        backend, resp.response, layout, layout.size * 2, label, onProgress, signal,
+      )
+    } catch (e) {
+      if (e?.name === 'AbortError') throw e
+      lastErr = e
+      if (attempt < 4) {
+        onRetry?.(label, attempt + 1, e)
+        await new Promise(r => setTimeout(r, 500 * 2 ** attempt))
+      }
+    }
+  }
+  throw lastErr || new Error(`${label} download failed`)
+}
+
 async function loadWeightsFromUrls(kernels, opts = {}) {
   const urls = opts.urls || {}
   if (!urls.model) throw new Error('model weights URL required')
   const cfg = opts.config || CONFIG
   const layout = parameterLayout(cfg)
   const onProgress = opts.onProgress || (() => {})
-  const modelSegs = await loadOneWeightFile(
-    kernels, urls.model, layout.size * 2, 'model weights', onProgress, opts.signal, opts.onRetry,
-    { layout, maxBufferBytes: opts.maxBufferBytes },
+  const modelParams = await loadModelWeightFile(
+    kernels, urls.model, layout, 'model weights', onProgress, opts.signal, opts.onRetry,
   )
   let engramStore = null
   if (urls.engram) {
@@ -408,7 +606,7 @@ async function loadWeightsFromUrls(kernels, opts = {}) {
     engramStore = new GpuWeightStore(kernels, engSegs, 'engram', cfg)
   }
   return {
-    model: new GpuWeightStore(kernels, modelSegs, 'model', cfg),
+    model: new GpuWeightStore(kernels, modelParams, 'model', cfg),
     engram: engramStore,
     config: cfg,
   }
@@ -424,9 +622,11 @@ window.CrowdGPTWebGPUModel = {
   configFromMeta,
   engramDim,
   parameterLayout,
+  buildSegmentSpecs,
   parseSafetensorsHeader,
   streamSafetensorsToBuffer,
   streamSafetensorsToSegments,
+  streamSafetensorsToParamBuffers,
   loadWeightsFromUrls,
   GpuWeightStore,
 }

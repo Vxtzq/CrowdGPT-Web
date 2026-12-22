@@ -430,7 +430,7 @@ async function readGpuSlice(device, buffer, byteOffset, byteLength) {
   })
   try {
     const enc = device.createCommandEncoder()
-    enc.copyBufferToBuffer(buffer, byteOffset, stage, 0, byteLength)
+    enc.copyBufferToBuffer(buffer, byteOffset, stage, 0, size)
     device.queue.submit([enc.finish()])
     await stage.mapAsync(GPUMapMode.READ)
     return new Uint8Array(stage.getMappedRange()).slice(0, byteLength)

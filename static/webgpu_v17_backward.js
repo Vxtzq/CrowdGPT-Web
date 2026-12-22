@@ -11,8 +11,8 @@ struct P { rows: u32, dim: u32, gridX: u32, pad: u32, eps: f32, p2: f32, p3: f32
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> gamma: array<f32>;
-@group(0) @binding(3) var<storage, read> dy: array<f32>;
-@group(0) @binding(4) var<storage, read_write> dx: array<f32>;
+@group(0) @binding(3) var<storage, read> gradY: array<f32>;
+@group(0) @binding(4) var<storage, read_write> gradX: array<f32>;
 @group(0) @binding(5) var<storage, read_write> invs: array<f32>;
 var<workgroup> sh: array<f32, 256>;
 @compute @workgroup_size(256)
@@ -32,7 +32,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let inv = inverseSqrt(sh[0] / f32(p.dim) + p.eps);
   var dot = 0.0;
   for (var i = tid; i < p.dim; i = i + 256u) {
-    dot = dot + dy[base + i] * gamma[i] * x[base + i];
+    dot = dot + gradY[base + i] * gamma[i] * x[base + i];
   }
   sh[tid] = dot;
   workgroupBarrier();
@@ -44,14 +44,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   if (tid == 0u) { invs[row] = inv; }
   let inv3 = inv * inv * inv;
   for (var i = tid; i < p.dim; i = i + 256u) {
-    dx[base + i] = gamma[i] * dy[base + i] * inv - inv3 * x[base + i] * dotAll / f32(p.dim);
+    gradX[base + i] = gamma[i] * gradY[base + i] * inv - inv3 * x[base + i] * dotAll / f32(p.dim);
   }
 }`,
 v17_rmsnorm_gamma: `
 struct P { rows: u32, dim: u32, gridX: u32, pad: u32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(2) var<storage, read> gradY: array<f32>;
 @group(0) @binding(3) var<storage, read> invs: array<f32>;
 @group(0) @binding(4) var<storage, read_write> dgamma: array<f32>;
 @compute @workgroup_size(64)
@@ -60,7 +60,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   if (idx >= p.dim) { return; }
   var dg = 0.0;
   for (var r = 0u; r < p.rows; r = r + 1u) {
-    dg = dg + dy[r * p.dim + idx] * x[r * p.dim + idx] * invs[r];
+    dg = dg + gradY[r * p.dim + idx] * x[r * p.dim + idx] * invs[r];
   }
   dgamma[idx] = dg;
 }`,
@@ -68,8 +68,8 @@ v17_l2norm_b: `
 struct P { rows: u32, dim: u32, gridX: u32, pad: u32, eps: f32, p2: f32, p3: f32, p4: f32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> dy: array<f32>;
-@group(0) @binding(3) var<storage, read_write> dx: array<f32>;
+@group(0) @binding(2) var<storage, read> gradY: array<f32>;
+@group(0) @binding(3) var<storage, read_write> gradX: array<f32>;
 var<workgroup> sh: array<f32, 128>;
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -88,7 +88,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let nrm = sqrt(sh[0]);
   let inv = 1.0 / max(nrm, p.eps);
   var dot = 0.0;
-  for (var i = tid; i < p.dim; i = i + 128u) { dot = dot + dy[base + i] * x[base + i]; }
+  for (var i = tid; i < p.dim; i = i + 128u) { dot = dot + gradY[base + i] * x[base + i]; }
   sh[tid] = dot;
   workgroupBarrier();
   for (var st = 64u; st > 0u; st = st >> 1u) {
@@ -98,8 +98,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let dotAll = sh[0];
   let inv3 = inv * inv * inv;
   for (var i = tid; i < p.dim; i = i + 128u) {
-    if (nrm <= p.eps) { dx[base + i] = dy[base + i] * inv; }
-    else { dx[base + i] = dy[base + i] * inv - inv3 * x[base + i] * dotAll; }
+    if (nrm <= p.eps) { gradX[base + i] = gradY[base + i] * inv; }
+    else { gradX[base + i] = gradY[base + i] * inv - inv3 * x[base + i] * dotAll; }
   }
 }`,
 v17_rope_b: `
@@ -107,7 +107,7 @@ struct P { n: u32, gridX: u32, heads: u32, half: u32, hd: u32, seq: u32, p6: u32
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> cosv: array<f32>;
 @group(0) @binding(2) var<storage, read> sinv: array<f32>;
-@group(0) @binding(3) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read> gradY: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -120,8 +120,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let base = (tok * p.heads + h) * p.hd;
   let c = cosv[pos * p.half + d];
   let s = sinv[pos * p.half + d];
-  let a = dy[base + 2u * d];
-  let b = dy[base + 2u * d + 1u];
+  let a = gradY[base + 2u * d];
+  let b = gradY[base + 2u * d + 1u];
   out[base + 2u * d] = a * c + b * s;
   out[base + 2u * d + 1u] = -a * s + b * c;
 }`,

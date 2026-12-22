@@ -721,7 +721,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
   silu_backward: `
 struct Params { n: u32, pad: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> dy: array<f32>;
+@group(0) @binding(1) var<storage, read> gradY: array<f32>;
 @group(0) @binding(2) var<storage, read> x: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 @compute @workgroup_size(64)
@@ -730,15 +730,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= p.n) { return; }
   let v = x[i];
   let s = 1.0 / (1.0 + exp(-v));
-  out[i] = dy[i] * s * (1.0 + v * (1.0 - s));
+  out[i] = gradY[i] * s * (1.0 + v * (1.0 - s));
 }`,
   layernorm_backward: `
 struct Params { rows: u32, dim: u32, pad: u32, eps: f32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> gamma: array<f32>;
-@group(0) @binding(3) var<storage, read> dy: array<f32>;
-@group(0) @binding(4) var<storage, read_write> dx: array<f32>;
+@group(0) @binding(3) var<storage, read> gradY: array<f32>;
+@group(0) @binding(4) var<storage, read_write> gradX: array<f32>;
 @group(0) @binding(5) var<storage, read_write> stats: array<f32>;
 var<workgroup> s1: array<f32, 256>;
 var<workgroup> s2: array<f32, 256>;
@@ -772,7 +772,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   var sumDyX = 0.0;
   for (var i = tid; i < p.dim; i = i + 256u) {
     let xhat = (x[row * p.dim + i] - mean) * inv;
-    let g = dy[row * p.dim + i];
+    let g = gradY[row * p.dim + i];
     sumDy = sumDy + g;
     sumDyX = sumDyX + g * xhat;
   }
@@ -794,15 +794,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   }
   for (var i = tid; i < p.dim; i = i + 256u) {
     let xhat = (x[row * p.dim + i] - mean) * inv;
-    dx[row * p.dim + i] = gamma[i] * inv / f32(p.dim) *
-      (f32(p.dim) * dy[row * p.dim + i] - sDy - xhat * sDyX);
+    gradX[row * p.dim + i] = gamma[i] * inv / f32(p.dim) *
+      (f32(p.dim) * gradY[row * p.dim + i] - sDy - xhat * sDyX);
   }
 }`,
   norm_param_grad: `
 struct Params { rows: u32, dim: u32, pad: u32, pad2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(2) var<storage, read> gradY: array<f32>;
 @group(0) @binding(3) var<storage, read> stats: array<f32>;
 @group(0) @binding(4) var<storage, read_write> dgamma: array<f32>;
 @group(0) @binding(5) var<storage, read_write> dbeta: array<f32>;
@@ -816,7 +816,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let mean = stats[r * 2u];
     let inv = stats[r * 2u + 1u];
     let xhat = (x[r * p.dim + d] - mean) * inv;
-    let g = dy[r * p.dim + d];
+    let g = gradY[r * p.dim + d];
     dg = dg + g * xhat;
     db = db + g;
   }
@@ -916,7 +916,7 @@ struct Params { tokens: u32, heads: u32, headDim: u32, halfDim: u32, seq: u32, p
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> cosv: array<f32>;
 @group(0) @binding(2) var<storage, read> sinv: array<f32>;
-@group(0) @binding(3) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read> gradY: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -931,8 +931,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let base = (token * p.heads + h) * p.headDim;
   let c = cosv[pos * half + d];
   let s = sinv[pos * half + d];
-  let a = dy[base + d];
-  let b = dy[base + d + half];
+  let a = gradY[base + d];
+  let b = gradY[base + d + half];
   out[base + d] = a * c + b * s;
   out[base + d + half] = -a * s + b * c;
 }`,

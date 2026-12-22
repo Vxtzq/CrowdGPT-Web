@@ -12,6 +12,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
     const cfg = stepOpts.config || window.CrowdGPTWebGPUModel?.CONFIG
     if (!cfg) throw new Error('CrowdGPT model config missing')
     const dim = cfg.dim
+    const engDim = Number(cfg.engramDim || cfg.dim)
     stepCount += 1
     const hyper = {
       lr: stepOpts.lr ?? opts.lr ?? 1e-4,
@@ -22,7 +23,8 @@ async function createOptimizer(kernels, weights, opts = {}) {
       step: stepCount,
     }
 
-    if (wteRows && wteRows.size && grads['wte.weight']) {
+    const wteName = grads['wte.weight'] ? 'wte.weight' : (grads['embed_tokens.weight'] ? 'embed_tokens.weight' : null)
+    if (wteRows && wteRows.size && wteName) {
       const ids = []
       const values = new Float32Array(wteRows.size * dim)
       let i = 0
@@ -33,7 +35,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
       }
       const idTensor = kernels.u32Tensor(new Uint32Array(ids))
       const valueTensor = kernels.tensor(values, [ids.length, dim])
-      await kernels.scatterRowsAddBf16(idTensor, valueTensor, grads['wte.weight'], ids.length, dim)
+      await kernels.scatterRowsAddBf16(idTensor, valueTensor, grads[wteName], ids.length, dim)
       idTensor.destroy()
       valueTensor.destroy()
     }
@@ -55,38 +57,38 @@ async function createOptimizer(kernels, weights, opts = {}) {
     if (engramRows && engramRows.size && engramStore) {
       const table = engramStore.viewEngram()
       const rowIds = []
-      const gradsArr = new Float32Array(engramRows.size * dim)
+      const gradsArr = new Float32Array(engramRows.size * engDim)
       let i = 0
       for (const [row, arr] of engramRows) {
         rowIds.push(row)
-        gradsArr.set(arr, i * dim)
+        gradsArr.set(arr, i * engDim)
         i += 1
       }
       const freshRows = rowIds.filter(id => !baseEngramRows.has(id))
       if (freshRows.length && window.CrowdGPTWebGPUDelta) {
-        const base = await window.CrowdGPTWebGPUDelta.readBf16Rows(kernels.device, table.buffer, freshRows, dim)
+        const base = await window.CrowdGPTWebGPUDelta.readBf16Rows(kernels.device, table.buffer, freshRows, engDim)
         for (const [id, row] of base) baseEngramRows.set(id, row)
       }
-      const mArr = new Float32Array(rowIds.length * dim)
-      const vArr = new Float32Array(rowIds.length * dim)
+      const mArr = new Float32Array(rowIds.length * engDim)
+      const vArr = new Float32Array(rowIds.length * engDim)
       for (let r = 0; r < rowIds.length; r++) {
         const st = engramState.get(rowIds[r])
         if (st) {
-          mArr.set(st.m, r * dim)
-          vArr.set(st.v, r * dim)
+          mArr.set(st.m, r * engDim)
+          vArr.set(st.v, r * engDim)
         }
       }
       const idTensor = kernels.u32Tensor(new Uint32Array(rowIds))
-      const gradTensor = kernels.tensor(gradsArr, [rowIds.length, dim])
-      const mTensor = kernels.tensor(mArr, [rowIds.length, dim])
-      const vTensor = kernels.tensor(vArr, [rowIds.length, dim])
-      await kernels.adamwBf16Sparse(table, idTensor, gradTensor, mTensor, vTensor, rowIds.length, dim, hyper)
+      const gradTensor = kernels.tensor(gradsArr, [rowIds.length, engDim])
+      const mTensor = kernels.tensor(mArr, [rowIds.length, engDim])
+      const vTensor = kernels.tensor(vArr, [rowIds.length, engDim])
+      await kernels.adamwBf16Sparse(table, idTensor, gradTensor, mTensor, vTensor, rowIds.length, engDim, hyper)
       const newM = await mTensor.read()
       const newV = await vTensor.read()
       for (let r = 0; r < rowIds.length; r++) {
         engramState.set(rowIds[r], {
-          m: newM.slice(r * dim, (r + 1) * dim),
-          v: newV.slice(r * dim, (r + 1) * dim),
+          m: newM.slice(r * engDim, (r + 1) * engDim),
+          v: newV.slice(r * engDim, (r + 1) * engDim),
         })
       }
       idTensor.destroy()

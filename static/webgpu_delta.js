@@ -6,6 +6,17 @@ const ENTRY_BYTES = 6
 const ENGRAM_Q4_BLOCK = 128
 const ENGRAM_Q4_LEVELS = 7
 const COORDINATOR_DELTA_FRAC = 0.02
+const SPK3_TAG = 'v17-fp32-1'
+const SPK3_MODEL = 661049233
+const SPK3_CONTROLS = 151441
+const SPK3_COMPACT = SPK3_MODEL - SPK3_CONTROLS
+const SPK3_MAX_CONTROL = 6144
+const SPK3_CHUNK = 4096
+const SPK3_FRAC = 1 / 16
+const SPK2_CHUNK_BYTES = 256 * 2 + 64 + 8
+const SPK2_HEADER_BYTES = 24
+const SPK3_PREFIX_BYTES = 8 + 124 * 8 + 4 * SPK3_CONTROLS
+const SPK3_BLOCK_BYTES = SPK3_PREFIX_BYTES + SPK2_HEADER_BYTES + (SPK3_COMPACT / SPK3_CHUNK) * SPK2_CHUNK_BYTES
 const bf16Lut = new Float32Array(65536)
 {
   const f = new Float32Array(1)
@@ -54,6 +65,109 @@ function f16BitsToF32(bits) {
   if (exp === 0) return sign * Math.pow(2, -14) * (mant / 1024)
   if (exp === 31) return mant ? NaN : sign * Infinity
   return sign * Math.pow(2, exp - 15) * (1 + mant / 1024)
+}
+
+function splitMagnitudes(a) {
+  const n = a.length
+  let total = 0
+  for (let i = 0; i < n; i++) total += a[i]
+  let t = total / n
+  for (let it = 0; it < 3; it++) {
+    let nb = 0, sBig = 0
+    for (let i = 0; i < n; i++) if (a[i] >= t) { nb++; sBig += a[i] }
+    if (!nb || nb === n) break
+    t = 0.5 * ((total - sBig) / (n - nb) + sBig / nb)
+  }
+  let nb = 0, sBig = 0
+  for (let i = 0; i < n; i++) if (a[i] >= t) { nb++; sBig += a[i] }
+  if (!nb || nb === n) {
+    const m = total / n
+    return { big: new Uint8Array(n).fill(1), small: m, large: m }
+  }
+  return { big: Uint8Array.from(a, v => v >= t ? 1 : 0), small: (total - sBig) / (n - nb), large: sBig / nb }
+}
+
+function quantise2bitStat(v) {
+  const n = v.length
+  let sum = 0
+  for (let i = 0; i < n; i++) sum += v[i]
+  const mu = sum / n
+  let varSum = 0
+  for (let i = 0; i < n; i++) { const d = v[i] - mu; varSum += d * d }
+  const sd = Math.sqrt(varSum / n) || 1
+  const e1 = mu - 3 * sd, e2 = mu, e3 = mu + 3 * sd
+  const codes = new Uint8Array(n)
+  let sum0 = 0, n0 = 0, sum1 = 0, n1 = 0, sum2 = 0, n2 = 0, sum3 = 0, n3 = 0
+  for (let i = 0; i < n; i++) {
+    const c = (v[i] >= e1 ? 1 : 0) + (v[i] >= e2 ? 1 : 0) + (v[i] >= e3 ? 1 : 0)
+    codes[i] = c
+    if (c === 0) { sum0 += v[i]; n0++ } else if (c === 1) { sum1 += v[i]; n1++ } else if (c === 2) { sum2 += v[i]; n2++ } else { sum3 += v[i]; n3++ }
+  }
+  const cents = new Float32Array([(mu - 6 * sd + e1) / 2, (e1 + e2) / 2, (e2 + e3) / 2, (e3 + mu + 6 * sd) / 2])
+  if (n0) cents[0] = sum0 / n0
+  if (n1) cents[1] = sum1 / n1
+  if (n2) cents[2] = sum2 / n2
+  if (n3) cents[3] = sum3 / n3
+  return { codes, cents }
+}
+
+function quantise2bit(vals) {
+  const n = vals.length
+  let nNeg = 0
+  for (let i = 0; i < n; i++) if (vals[i] < 0) nNeg++
+  if (nNeg === 0 || nNeg === n) return quantise2bitStat(vals)
+  const neg = new Float32Array(nNeg), pos = new Float32Array(n - nNeg)
+  let ni = 0, pi = 0
+  for (let i = 0; i < n; i++) {
+    if (vals[i] < 0) neg[ni++] = -vals[i]
+    else pos[pi++] = vals[i]
+  }
+  const sn = splitMagnitudes(neg), sp = splitMagnitudes(pos)
+  const codes = new Uint8Array(n)
+  let cneg = 0, cpos = 0
+  for (let i = 0; i < n; i++) {
+    if (vals[i] < 0) codes[i] = sn.big[cneg++] ? 0 : 1
+    else codes[i] = sp.big[cpos++] ? 3 : 2
+  }
+  return { codes, cents: new Float32Array([-sn.large, -sn.small, sp.small, sp.large]) }
+}
+
+function selectChunkTop(vals, m) {
+  const n = vals.length
+  const idx = new Uint16Array(n)
+  for (let i = 0; i < n; i++) idx[i] = i
+  const target = m - 1
+  let lo = 0, hi = n - 1
+  while (lo < hi) {
+    const pivot = Math.abs(vals[idx[(lo + hi) >> 1]])
+    let i = lo, j = hi
+    while (i <= j) {
+      while (Math.abs(vals[idx[i]]) > pivot) i++
+      while (Math.abs(vals[idx[j]]) < pivot) j--
+      if (i <= j) { const t = idx[i]; idx[i] = idx[j]; idx[j] = t; i++; j-- }
+    }
+    if (target <= j) hi = j
+    else if (target >= i) lo = i
+    else break
+  }
+  const picked = Array.from(idx.subarray(0, m)).sort((a, b) => a - b)
+  return Uint16Array.from(picked)
+}
+
+function writeSpk2Chunk(out, off, vals) {
+  const m = 256
+  const picked = selectChunkTop(vals, m)
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength)
+  for (let i = 0; i < m; i++) dv.setUint16(off + i * 2, picked[i], true)
+  const sel = new Float32Array(m)
+  for (let i = 0; i < m; i++) sel[i] = vals[picked[i]]
+  const { codes, cents } = quantise2bit(sel)
+  const codeOff = off + m * 2
+  for (let i = 0; i < m; i += 4) {
+    out[codeOff + (i >> 2)] = (codes[i] & 3) | ((codes[i + 1] & 3) << 2) | ((codes[i + 2] & 3) << 4) | ((codes[i + 3] & 3) << 6)
+  }
+  const centOff = codeOff + m / 4
+  for (let j = 0; j < 4; j++) dv.setUint16(centOff + j * 2, f32ToF16Bits(cents[j]), true)
 }
 
 function selectTopK(values, frac = COORDINATOR_DELTA_FRAC, minEntries = 1) {
@@ -429,8 +543,8 @@ function embSharedBeta(meta, opts = {}) {
 }
 
 async function computeWteDeltaMean(kernels, weights, baseUrl, layout, opts = {}) {
-  const param = layout.byName.get('wte.weight') || layout.params[0]
-  if (!param || param.name !== 'wte.weight' || param.shape.length !== 2) return null
+  const param = layout.byName.get('wte.weight') || layout.byName.get('embed_tokens.weight') || layout.params[0]
+  if (!param || (param.name !== 'wte.weight' && param.name !== 'embed_tokens.weight') || param.shape.length !== 2) return null
   const rows = param.shape[0]
   const dim = param.shape[1]
   const modelStore = weights.model || weights
@@ -463,7 +577,7 @@ async function computeWteDeltaMean(kernels, weights, baseUrl, layout, opts = {})
 async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
   const frac = opts.frac ?? COORDINATOR_DELTA_FRAC
   const modelStore = weights.model || weights
-  const layout = opts.layout || window.CrowdGPTWebGPUModel.parameterLayout()
+  const layout = opts.layout || window.CrowdGPTWebGPUModel.parameterLayout(opts.config)
   const stream = await openSafetensorsData(baseUrl, opts)
   const device = kernels.device
   const chunkElems = Math.max(2, (opts.chunkElems || 1_000_000) & ~1)
@@ -476,7 +590,7 @@ async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
   for (const param of layout.params) {
     const k = Math.max(1, Math.min(param.numel, Math.round(frac * param.numel)))
     const top = new StreamingTopK(k)
-    const isWte = param.name === 'wte.weight'
+    const isWte = param.name === 'wte.weight' || param.name === 'embed_tokens.weight'
     const dimWte = param.shape.length === 2 ? param.shape[1] : 1
     let offset = 0
     while (offset < param.numel) {
@@ -508,6 +622,82 @@ async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
   return { block: await encodeSparseBlockAsync(pairs, layout.size, opts), pairs, entries, total: layout.size }
 }
 
+async function computeSpk3Delta(kernels, weights, baseUrl, opts = {}) {
+  const modelStore = weights.model || weights
+  const layout = opts.layout || window.CrowdGPTWebGPUModel.parameterLayout(opts.config)
+  if (!layout.v17 || layout.size !== SPK3_MODEL) throw new Error('SPK3 requires the pinned Crowd-1.7 layout')
+  const controlParams = layout.params.filter(p => p.numel <= SPK3_MAX_CONTROL)
+  const totalControls = controlParams.reduce((a, p) => a + p.numel, 0)
+  if (controlParams.length !== 124 || totalControls !== SPK3_CONTROLS || SPK3_COMPACT % SPK3_CHUNK !== 0) throw new Error('unexpected v1.7 SPK3 layout')
+  const nChunks = SPK3_COMPACT / SPK3_CHUNK
+  if (SPK3_PREFIX_BYTES + SPK2_HEADER_BYTES + nChunks * SPK2_CHUNK_BYTES !== SPK3_BLOCK_BYTES) throw new Error('bad SPK3 block size')
+  const out = new Uint8Array(SPK3_BLOCK_BYTES)
+  const dv = new DataView(out.buffer)
+  out.set([0x53, 0x50, 0x4b, 0x33], 0)
+  dv.setFloat32(4, 1, true)
+  let spanOff = 8
+  for (const p of controlParams) {
+    dv.setUint32(spanOff, p.offset, true)
+    dv.setUint32(spanOff + 4, p.numel, true)
+    spanOff += 8
+  }
+  const controlsStart = 8 + 8 * controlParams.length
+  const compactStart = controlsStart + 4 * totalControls
+  const chunksStart = compactStart + SPK2_HEADER_BYTES
+  out.set([0x53, 0x50, 0x4b, 0x32], compactStart)
+  dv.setUint32(compactStart + 4, SPK3_CHUNK, true)
+  dv.setUint32(compactStart + 8, nChunks, true)
+  dv.setUint32(compactStart + 12, SPK3_COMPACT, true)
+  dv.setUint32(compactStart + 16, 256, true)
+  dv.setUint32(compactStart + 20, 256, true)
+  const controls = new Float32Array(totalControls)
+  const chunk = new Float32Array(SPK3_CHUNK)
+  const stream = await openSafetensorsData(baseUrl, opts)
+  const device = kernels.device
+  const chunkElems = Math.max(2, (opts.chunkElems || 1_000_000) & ~1)
+  const wteMean = opts.wteMean || null
+  const projFactor = opts.embBeta != null && opts.embBeta < 1 ? 1 - opts.embBeta : 0
+  let ctlWrite = 0, chunkFill = 0, chunkIndex = 0, entries = totalControls, chunks = 0
+  for (const param of layout.params) {
+    const isControl = param.numel <= SPK3_MAX_CONTROL
+    const isWte = param.name === 'wte.weight' || param.name === 'embed_tokens.weight'
+    const dimWte = param.shape.length === 2 ? param.shape[1] : 1
+    let offset = 0
+    while (offset < param.numel) {
+      const n = Math.min(chunkElems, param.numel - offset)
+      const bytesLen = n * 2
+      const baseBytes = await stream.readExact(bytesLen)
+      const ref = modelStore.resolveByteRange((param.offset + offset) * 2, bytesLen)
+      const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
+      const baseU16 = new Uint16Array(baseBytes.buffer, baseBytes.byteOffset, n)
+      const curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+      let col = offset % dimWte
+      for (let j = 0; j < n; j++) {
+        let delta = bf16Lut[curU16[j]] - bf16Lut[baseU16[j]]
+        if (isWte && projFactor && wteMean) delta -= projFactor * wteMean[col]
+        if (++col === dimWte) col = 0
+        if (isControl) controls[ctlWrite++] = delta
+        else {
+          chunk[chunkFill++] = delta
+          if (chunkFill === SPK3_CHUNK) {
+            writeSpk2Chunk(out, chunksStart + chunkIndex * SPK2_CHUNK_BYTES, chunk)
+            chunkIndex++
+            entries += 256
+            chunkFill = 0
+          }
+        }
+      }
+      offset += n
+      if ((++chunks & 3) === 0 && opts.yield) await opts.yield()
+    }
+    opts.onProgress?.({ phase: 'delta', loaded: param.offset + param.numel, total: layout.size, param: param.name })
+    if (opts.yield) await opts.yield()
+  }
+  if (ctlWrite !== totalControls || chunkFill !== 0 || chunkIndex !== nChunks) throw new Error('incomplete SPK3 delta')
+  for (let i = 0; i < totalControls; i++) dv.setFloat32(controlsStart + i * 4, controls[i], true)
+  return { block: out, pairs: [], entries, total: layout.size, controls: totalControls, chunks: nChunks }
+}
+
 async function computeEngramDelta(kernels, engramStore, baseRows, dim, opts = {}) {
   if (!engramStore || !baseRows || !baseRows.size) {
     return { indices: new Uint32Array(0), rowBytes: engramQ4RowBytes(dim), data: new Uint8Array(0), covered: 0 }
@@ -531,29 +721,36 @@ async function computeEngramDelta(kernels, engramStore, baseRows, dim, opts = {}
 }
 
 async function buildDeltaBundle(kernels, weights, optimizer, meta, opts = {}) {
-  const cfg = opts.config || window.CrowdGPTWebGPUModel.CONFIG
+  const cfg = opts.config || window.CrowdGPTWebGPUModel.configFromMeta(meta)
   const cc = meta?.crossCheck || {}
-  const frac = Number(cc.targetSparseFrac || opts.frac || COORDINATOR_DELTA_FRAC)
+  const layout = window.CrowdGPTWebGPUModel.parameterLayout(cfg)
+  const spk3Tag = cc.controlCodec === SPK3_TAG
+  const frac = spk3Tag ? SPK3_FRAC : Number(cc.targetSparseFrac || opts.frac || COORDINATOR_DELTA_FRAC)
   const urls = window.CrowdGPTBrowserClient.weightUrls(meta)
   const modelUrl = urls.find(f => f.role === 'model')?.url
   if (!modelUrl) throw new Error('model weights URL missing for delta')
   const embBeta = embSharedBeta(meta, opts)
-  const layout = window.CrowdGPTWebGPUModel.parameterLayout()
   const wteMean = embBeta < 1
     ? await computeWteDeltaMean(kernels, weights, modelUrl, layout, {
         chunkElems: opts.chunkElems, signal: opts.signal, yield: opts.yield,
       })
     : null
-  const dense = await computeDenseDelta(kernels, weights, modelUrl, {
-    frac, chunkElems: opts.chunkElems, signal: opts.signal, onProgress: opts.onProgress,
-    yield: opts.yield, embBeta, wteMean, layout,
-  })
+  const dense = spk3Tag
+    ? await computeSpk3Delta(kernels, weights, modelUrl, {
+        chunkElems: opts.chunkElems, signal: opts.signal, onProgress: opts.onProgress,
+        yield: opts.yield, embBeta, wteMean, layout, config: cfg,
+      })
+    : await computeDenseDelta(kernels, weights, modelUrl, {
+        frac, chunkElems: opts.chunkElems, signal: opts.signal, onProgress: opts.onProgress,
+        yield: opts.yield, embBeta, wteMean, layout, config: cfg,
+      })
+  const cfgEngDim = Number(cfg.engramDim || cfg.dim)
   const engramStore = weights.engram || null
   const engram = engramStore && optimizer?.baseEngramRows?.size
-    ? await computeEngramDelta(kernels, engramStore, optimizer.baseEngramRows, cfg.dim, {
+    ? await computeEngramDelta(kernels, engramStore, optimizer.baseEngramRows, cfgEngDim, {
         maxFrac: opts.engramMaxFrac, massFrac: opts.engramMassFrac,
       })
-    : { indices: new Uint32Array(0), rowBytes: engramQ4RowBytes(cfg.dim), data: new Uint8Array(0), covered: 0 }
+    : { indices: new Uint32Array(0), rowBytes: engramQ4RowBytes(cfgEngDim), data: new Uint8Array(0), covered: 0 }
   const steps = Number(opts.steps || 0)
   const tokens = Number(opts.tokens || 0)
   const header = {
@@ -566,6 +763,7 @@ async function buildDeltaBundle(kernels, weights, optimizer, meta, opts = {}) {
     baseCodec: 'sparse',
     baseBytes: dense.block.length,
     baseCount: dense.entries,
+    ...(spk3Tag ? { controlCodec: SPK3_TAG } : {}),
     paradigm: 'backprop',
     deltaSchema: embBeta < 1 ? 'embproj1' : 'plain',
     dilocoInner: 0,
@@ -628,9 +826,16 @@ window.CrowdGPTWebGPUDelta = {
   SPARSE_HEADER_BYTES,
   ENTRY_BYTES,
   COORDINATOR_DELTA_FRAC,
+  SPK3_TAG,
+  SPK3_BLOCK_BYTES,
+  SPK3_CONTROLS,
+  SPK3_MODEL,
   f32ToBf16Bits,
   f32ToF16Bits,
   f16BitsToF32,
+  quantise2bit,
+  writeSpk2Chunk,
+  computeSpk3Delta,
   selectTopK,
   StreamingTopK,
   encodeSparseBlock,

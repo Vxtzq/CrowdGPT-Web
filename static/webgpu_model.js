@@ -2,9 +2,22 @@
    The safetensors files hold one flat bf16 tensor in the same parameter order as PyTorch named_parameters(). */
 {
 const CONFIG = {
+  modelVersion: 'v1.6', architecture: 'SotaGPT',
   vocabSize: 151669, dim: 1536, nLayers: 24, nHeads: 16, nKvHeads: 4,
   headDim: 96, maxSeqLen: 2048, mlpHidden: 2560, weightTying: true,
-  engramBuckets: 227865,
+  engramBuckets: 227865, engramDim: 1536, embShared: 0.1,
+}
+const V17_CONFIG = {
+  modelVersion: 'v1.7', architecture: 'CrowdV17',
+  vocabSize: 65536, dim: 1536, nLayers: 20,
+  numEntryLayers: 6, numCoreLayers: 8, numExitLayers: 6,
+  numLoops: 2, maxLoops: 3, effectiveLayers: 28,
+  nHeads: 16, nKvHeads: 4, headDim: 96, maxSeqLen: 4096, mlpHidden: 4352,
+  ropeTheta: 50000, rmsNormEps: 1e-6, qkNorm: true, useLoopFilm: true,
+  useValueResidual: true, useDeltanet: true, deltanetFullEvery: 4,
+  deltanetChunkSize: 64, mtpWeight: 0.2, zLossWeight: 1e-4,
+  chunkedCeTokens: 1024, engramBuckets: 683593, engramDim: 512,
+  engramLayer: 2, embShared: 0.1, weightTying: true,
 }
 const DIM = CONFIG.dim
 const BLOCK_SIZE = DIM * 2 + DIM * (CONFIG.nHeads * CONFIG.headDim)
@@ -12,10 +25,25 @@ const BLOCK_SIZE = DIM * 2 + DIM * (CONFIG.nHeads * CONFIG.headDim)
   + DIM * CONFIG.mlpHidden * 2 + CONFIG.mlpHidden * DIM
 const EXPECTED_MODEL_SIZE = CONFIG.vocabSize * DIM + CONFIG.nLayers * BLOCK_SIZE + DIM * 2
 const EXPECTED_ENGRAM_SIZE = CONFIG.engramBuckets * DIM
+const V17_MODEL_SIZE = 661049233
+const layoutCache = new Map()
 
-let layoutCache = null
-function parameterLayout() {
-  if (layoutCache) return layoutCache
+function isV17Config(cfg) {
+  return Boolean(cfg) && (cfg.architecture === 'CrowdV17' || String(cfg.modelVersion || '').toLowerCase() === 'v1.7')
+}
+function configFromMeta(md) {
+  const c = md?.modelConfig
+  if (isV17Config(c) || String(md?.modelVersion || '').toLowerCase() === 'v1.7') return { ...V17_CONFIG, ...(c || {}) }
+  return { ...CONFIG }
+}
+function engramDim(cfg = CONFIG) { return Number(cfg.engramDim || cfg.dim) }
+function parameterLayout(cfg = CONFIG) {
+  cfg = cfg || CONFIG
+  const key = JSON.stringify([cfg.architecture || cfg.modelVersion, cfg.vocabSize, cfg.dim, cfg.nLayers,
+    cfg.numEntryLayers, cfg.numCoreLayers, cfg.numExitLayers, cfg.maxLoops, cfg.nHeads, cfg.nKvHeads,
+    cfg.headDim, cfg.mlpHidden, cfg.engramDim, cfg.weightTying, cfg.useLoopFilm, cfg.useValueResidual,
+    cfg.useDeltanet, cfg.qkNorm])
+  if (layoutCache.has(key)) return layoutCache.get(key)
   const out = []
   let offset = 0
   const add = (name, shape) => {
@@ -23,30 +51,101 @@ function parameterLayout() {
     out.push({ name, shape: [...shape], offset, numel })
     offset += numel
   }
-  add('wte.weight', [CONFIG.vocabSize, DIM])
-  for (let i = 0; i < CONFIG.nLayers; i++) {
-    const p = `blocks.${i}.`
-    add(`${p}ln_1.weight`, [DIM])
-    add(`${p}ln_1.bias`, [DIM])
-    add(`${p}attn.wq.weight`, [CONFIG.nHeads * CONFIG.headDim, DIM])
-    add(`${p}attn.wk.weight`, [CONFIG.nKvHeads * CONFIG.headDim, DIM])
-    add(`${p}attn.wv.weight`, [CONFIG.nKvHeads * CONFIG.headDim, DIM])
-    add(`${p}attn.wo.weight`, [DIM, DIM])
-    add(`${p}ln_2.weight`, [DIM])
-    add(`${p}ln_2.bias`, [DIM])
-    add(`${p}mlp.w1.weight`, [CONFIG.mlpHidden, DIM])
-    add(`${p}mlp.w2.weight`, [CONFIG.mlpHidden, DIM])
-    add(`${p}mlp.w3.weight`, [DIM, CONFIG.mlpHidden])
+  const v17 = isV17Config(cfg)
+  if (v17) {
+    const d = cfg.dim, h = cfg.mlpHidden, hd = cfg.headDim
+    const nh = cfg.nHeads, nkv = cfg.nKvHeads, qkvD = nh * hd
+    const maxLoops = cfg.maxLoops || 3
+    const useFilm = cfg.useLoopFilm !== false, useVres = cfg.useValueResidual !== false
+    const qkNorm = cfg.qkNorm !== false, useDn = cfg.useDeltanet !== false
+    const dnEvery = cfg.deltanetFullEvery || 4
+    const nEntry = cfg.numEntryLayers ?? 6, nCore = cfg.numCoreLayers ?? 8, nExit = cfg.numExitLayers ?? 6
+    add('embed_tokens.weight', [cfg.vocabSize, d])
+    const addBlock = (prefix, isCore, isDn, acceptVres) => {
+      if (isCore && useFilm) {
+        add(`${prefix}loop_film_attn`, [maxLoops, d])
+        add(`${prefix}loop_film_mlp`, [maxLoops, d])
+      }
+      if (!isDn && useVres && acceptVres) add(`${prefix}v_res_alpha`, [1])
+      add(`${prefix}norm1.weight`, [d])
+      add(`${prefix}norm2.weight`, [d])
+      if (isDn) {
+        add(`${prefix}deltanet.q_proj.weight`, [qkvD, d])
+        add(`${prefix}deltanet.k_proj.weight`, [qkvD, d])
+        add(`${prefix}deltanet.v_proj.weight`, [qkvD, d])
+        add(`${prefix}deltanet.g_proj.weight`, [qkvD, d])
+        add(`${prefix}deltanet.alpha_proj.weight`, [nh, d])
+        add(`${prefix}deltanet.alpha_proj.bias`, [nh])
+        add(`${prefix}deltanet.beta_proj.weight`, [nh, d])
+        add(`${prefix}deltanet.beta_proj.bias`, [nh])
+        add(`${prefix}deltanet.o_norm.weight`, [hd])
+        add(`${prefix}deltanet.proj.weight`, [d, qkvD])
+      } else {
+        add(`${prefix}q_proj.weight`, [qkvD, d])
+        add(`${prefix}k_proj.weight`, [nkv * hd, d])
+        add(`${prefix}v_proj.weight`, [nkv * hd, d])
+        add(`${prefix}o_proj.weight`, [d, qkvD])
+        if (qkNorm) {
+          add(`${prefix}q_norm.weight`, [hd])
+          add(`${prefix}k_norm.weight`, [hd])
+        }
+      }
+      add(`${prefix}gate_proj.weight`, [h, d])
+      add(`${prefix}up_proj.weight`, [h, d])
+      add(`${prefix}down_proj.weight`, [d, h])
+    }
+    for (let i = 0; i < nEntry; i++) addBlock(`entry_blocks.${i}.`, false, false, i > 0)
+    for (let i = 0; i < nCore; i++) {
+      const isDn = useDn && ((i + 1) % dnEvery !== 0)
+      addBlock(`core_blocks.${i}.`, true, isDn, true)
+    }
+    for (let i = 0; i < nExit; i++) addBlock(`exit_blocks.${i}.`, false, false, true)
+    add('loop_cond.loop_emb', [maxLoops, d])
+    add('loop_cond.loop_alpha', [maxLoops])
+    add('loop_cond.loop_norm.weight', [d])
+    add('norm.weight', [d])
+    add('mtp_head.norm_h.weight', [d])
+    add('mtp_head.norm_e.weight', [d])
+    add('mtp_head.proj.weight', [d, 2 * d])
+    add('mtp_head.out_norm.weight', [d])
+    if (cfg.engramBuckets > 0) {
+      add('engram.gate', [1])
+      add('engram.norm.weight', [engramDim(cfg)])
+      add('engram.proj.weight', [d, engramDim(cfg)])
+    }
+    if (!cfg.weightTying) add('lm_head.weight', [cfg.vocabSize, d])
+    if (cfg.dim === 1536 && cfg.numEntryLayers === 6 && cfg.numCoreLayers === 8 && cfg.numExitLayers === 6
+        && cfg.vocabSize === 65536 && cfg.mlpHidden === 4352 && cfg.engramDim === 512
+        && offset !== V17_MODEL_SIZE) throw new Error(`v1.7 layout mismatch: ${offset} != ${V17_MODEL_SIZE}`)
+  } else {
+    add('wte.weight', [cfg.vocabSize, cfg.dim])
+    for (let i = 0; i < cfg.nLayers; i++) {
+      const p = `blocks.${i}.`
+      add(`${p}ln_1.weight`, [cfg.dim])
+      add(`${p}ln_1.bias`, [cfg.dim])
+      add(`${p}attn.wq.weight`, [cfg.nHeads * cfg.headDim, cfg.dim])
+      add(`${p}attn.wk.weight`, [cfg.nKvHeads * cfg.headDim, cfg.dim])
+      add(`${p}attn.wv.weight`, [cfg.nKvHeads * cfg.headDim, cfg.dim])
+      add(`${p}attn.wo.weight`, [cfg.dim, cfg.dim])
+      add(`${p}ln_2.weight`, [cfg.dim])
+      add(`${p}ln_2.bias`, [cfg.dim])
+      add(`${p}mlp.w1.weight`, [cfg.mlpHidden, cfg.dim])
+      add(`${p}mlp.w2.weight`, [cfg.mlpHidden, cfg.dim])
+      add(`${p}mlp.w3.weight`, [cfg.dim, cfg.mlpHidden])
+    }
+    add('ln_f.weight', [cfg.dim])
+    add('ln_f.bias', [cfg.dim])
+    if (offset !== EXPECTED_MODEL_SIZE) throw new Error(`layout mismatch: ${offset} != ${EXPECTED_MODEL_SIZE}`)
   }
-  add('ln_f.weight', [DIM])
-  add('ln_f.bias', [DIM])
-  if (offset !== EXPECTED_MODEL_SIZE) throw new Error(`layout mismatch: ${offset} != ${EXPECTED_MODEL_SIZE}`)
-  layoutCache = Object.freeze({
+  const layout = Object.freeze({
     params: Object.freeze(out.map(p => Object.freeze(p))),
     byName: new Map(out.map(p => [p.name, p])),
     size: offset,
+    config: cfg,
+    v17,
   })
-  return layoutCache
+  layoutCache.set(key, layout)
+  return layout
 }
 
 function concatBytes(a, b) {
@@ -199,16 +298,17 @@ async function streamSafetensorsToBuffer(backend, response, expectedBytes, label
 }
 
 class GpuWeightStore {
-  constructor(kernels, segments, role) {
+  constructor(kernels, segments, role, config = CONFIG) {
     this.kernels = kernels
     this.role = role
+    this.config = config
     this.segments = segments.map(s => ({
       buffer: s.buffer,
       startElem: s.startByte / 2,
       endElem: s.endByte / 2,
     }))
     this.buffer = this.segments.length === 1 ? this.segments[0].buffer : null
-    this.layout = role === 'model' ? parameterLayout() : null
+    this.layout = role === 'model' ? parameterLayout(config) : null
   }
   resolveElemRange(start, count) {
     const end = start + count
@@ -231,7 +331,7 @@ class GpuWeightStore {
   viewEngram() {
     if (this.role !== 'engram') throw new Error('not an engram weight store')
     if (this.segments.length !== 1) throw new Error('engram weights span multiple buffers')
-    const shape = [CONFIG.engramBuckets, DIM]
+    const shape = [this.config.engramBuckets, engramDim(this.config)]
     const { GpuTensor } = window.CrowdGPTWebGPUKernels
     return new GpuTensor(this.kernels, this.segments[0].buffer, shape, 0)
   }
@@ -292,29 +392,37 @@ async function loadOneWeightFile(kernels, url, expectedBytes, label, onProgress,
 async function loadWeightsFromUrls(kernels, opts = {}) {
   const urls = opts.urls || {}
   if (!urls.model) throw new Error('model weights URL required')
+  const cfg = opts.config || CONFIG
+  const layout = parameterLayout(cfg)
   const onProgress = opts.onProgress || (() => {})
   const modelSegs = await loadOneWeightFile(
-    kernels, urls.model, EXPECTED_MODEL_SIZE * 2, 'model weights', onProgress, opts.signal, opts.onRetry,
-    { layout: parameterLayout(), maxBufferBytes: opts.maxBufferBytes },
+    kernels, urls.model, layout.size * 2, 'model weights', onProgress, opts.signal, opts.onRetry,
+    { layout, maxBufferBytes: opts.maxBufferBytes },
   )
   let engramStore = null
   if (urls.engram) {
     const engSegs = await loadOneWeightFile(
-      kernels, urls.engram, EXPECTED_ENGRAM_SIZE * 2, 'engram weights', onProgress, opts.signal, opts.onRetry,
+      kernels, urls.engram, cfg.engramBuckets * engramDim(cfg) * 2, 'engram weights', onProgress, opts.signal, opts.onRetry,
       { maxBufferBytes: opts.maxBufferBytes },
     )
-    engramStore = new GpuWeightStore(kernels, engSegs, 'engram')
+    engramStore = new GpuWeightStore(kernels, engSegs, 'engram', cfg)
   }
   return {
-    model: new GpuWeightStore(kernels, modelSegs, 'model'),
+    model: new GpuWeightStore(kernels, modelSegs, 'model', cfg),
     engram: engramStore,
+    config: cfg,
   }
 }
 
 window.CrowdGPTWebGPUModel = {
   CONFIG,
+  V17_CONFIG,
+  V17_MODEL_SIZE,
   EXPECTED_MODEL_SIZE,
   EXPECTED_ENGRAM_SIZE,
+  isV17Config,
+  configFromMeta,
+  engramDim,
   parameterLayout,
   parseSafetensorsHeader,
   streamSafetensorsToBuffer,

@@ -4,7 +4,7 @@
 {
 const DEFAULT_SERVER = 'https://server.crowdgpt.net'
 const MODELDATA_ENDPOINT = 'https://huggingface.co'
-const CLIENT_VERSION = '4.40'
+const CLIENT_VERSION = '4.45'
 const MIB = 1024 * 1024
 const COHORT_MAX_SLICE = 64 * MIB
 
@@ -105,6 +105,8 @@ class Coordinator {
       'X-Client-Backend': 'WEBGPU',
       'X-Client-Batch-Size': '2',
       'X-Client-Batch-Size-Declared': '2',
+      'X-Client-Batch-Size-V17': '1',
+      'X-Client-Batch-Size-Declared-V17': '1',
       'X-Client-Oom-Downscales': '0',
       'X-Client-Vram-Gb': String(Number(b.vramTotal || 12).toFixed(2)),
       'X-Client-Tokens-Per-Sec': String(Math.round(this.tokensPerSec || 0)),
@@ -115,12 +117,13 @@ class Coordinator {
       'X-Client-Optim-Can-Fp32': '1',
       'X-Client-Optim-Can-8bit': '0',
       'X-Client-Engram': '1',
+      'X-Client-SPK3': 'v17-fp32-1',
       'X-Client-Delta-Codec': 'sparse',
       'X-Client-Engram-Codec': 'q4',
       'X-Client-Target-Lr': '1',
       'X-Client-Target-Warmup': '1',
       'X-Client-Compiled': '0',
-      'X-Client-Model-Versions': 'v1.6',
+      'X-Client-Model-Versions': 'v1.6,v1.7',
       'X-Client-DeltaNet-Kernel': 'torch',
       'X-Client-Device': this.deviceId,
       'X-Client-Compute-Cap': '',
@@ -462,7 +465,7 @@ async function downloadDataset(md, opts = {}) {
 
 function weightUrls(md) {
   const w = md.weights || {}
-  const repo = w.repo || 'Vxtzq/Crowd-v1.6'
+  const repo = w.repo || (String(md.modelVersion || '').toLowerCase() === 'v1.7' ? 'CrowdGPT/Crowd-v1.7' : 'Vxtzq/Crowd-v1.6')
   const rev = w.revision || 'main'
   const files = w.files || {}
   const out = []

@@ -11,9 +11,10 @@ function concatBatch(rows, tokens, seq) {
 
 function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   const kernels = gpu.kernels
-  const config = window.CrowdGPTWebGPUModel.CONFIG
+  const config = window.CrowdGPTWebGPUModel.configFromMeta(meta)
   const cc = meta?.crossCheck || {}
-  const batchSize = Math.max(1, Number(cc.targetBatchSize || dataset?.bs || 2))
+  const maxBatch = config.v17 || window.CrowdGPTWebGPUModel.isV17Config(config) ? 1 : 2
+  const batchSize = Math.max(1, Math.min(maxBatch, Number(cc.targetBatchSize || dataset?.bs || maxBatch)))
   const totalSteps = Math.max(1, Number(opts.steps || cc.targetLocalSteps || DEFAULT_STEPS))
   const lr = Number(opts.lr || cc.targetLr || DEFAULT_LR)
   const seqLen = Math.max(1, Number(dataset?.tps ? dataset.tps - 1 : (dataset?.spec?.tps ? dataset.spec.tps - 1 : 64)))
@@ -198,6 +199,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         lossStd: Math.sqrt(variance),
         lossSamples: state.lossCount,
         yield: yieldUi,
+        config,
       })
       const mb = (file.bytes.length / 1048576).toFixed(2)
       window.CrowdGPTBrowserTrainer?.update({

@@ -679,6 +679,7 @@ async function startPrepare() {
       for (const f of CrowdGPTBrowserClient.weightUrls(md)) urls[f.role] = f.url
       g.weights = await CrowdGPTWebGPUModel.loadWeightsFromUrls(g.kernels, {
         urls,
+        config: CrowdGPTWebGPUModel.configFromMeta(md),
         signal: ctrl.signal,
         onProgress(p) { setDataProgress(p.label || 'weights', p.loaded, p.total) },
         onRetry(label, attempt, e) {

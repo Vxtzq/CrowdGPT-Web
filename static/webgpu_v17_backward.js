@@ -455,6 +455,153 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     }
   }
 }`,
+v17_delta_b_chunk: `
+struct P { batch: u32, seq: u32, nh: u32, hd: u32, inner: u32, chunk: u32, nChunks: u32, cIndex: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read> decPack: array<f32>;
+@group(0) @binding(5) var<storage, read> dO: array<f32>;
+@group(0) @binding(6) var<storage, read_write> scratch: array<f32>;
+@group(0) @binding(7) var<storage, read_write> out: array<f32>;
+@group(0) @binding(8) var<storage, read> extCkpt: array<f32>;
+var<workgroup> sh0: array<f32, 128>;
+var<workgroup> sh1: array<f32, 128>;
+var<workgroup> sh2: array<f32, 128>;
+var<workgroup> sh3: array<f32, 128>;
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid = lid.x;
+  let hd = p.hd;
+  let matSize = hd * hd;
+  let widHead = wid.x;
+  let b = widHead / p.nh;
+  let h = widHead % p.nh;
+  let tokens = p.batch * p.seq;
+  let decStride = tokens * p.nh;
+  let extCkptBase = widHead * p.nChunks * matSize;
+  let inner = p.inner;
+  let tokInner = tokens * inner;
+  let outDqOff = 0u;
+  let outDkOff = ((tokInner + 63u) / 64u) * 64u;
+  let outDvOff = ((outDkOff + tokInner + 63u) / 64u) * 64u;
+  let outDaOff = ((outDvOff + tokInner + 63u) / 64u) * 64u;
+  let outDbOff = ((outDaOff + tokens * p.nh + 63u) / 64u) * 64u;
+  let headStride = (p.chunk + 2u) * matSize;
+  let sBase = widHead * headStride;
+  let saveBase = sBase;
+  let dBase = saveBase + p.chunk * matSize;
+  let stBase = dBase + matSize;
+  let c = p.cIndex;
+  let cstart = c * p.chunk;
+  let clen = min(p.chunk, p.seq - cstart);
+
+  if (tid < hd) {
+    let col = tid;
+    if (c == p.nChunks - 1u) {
+      for (var r = 0u; r < hd; r = r + 1u) { scratch[dBase + col * hd + r] = 0.0; }
+    }
+    for (var r = 0u; r < hd; r = r + 1u) {
+      scratch[stBase + r * hd + col] = extCkpt[extCkptBase + c * matSize + r * hd + col];
+    }
+    for (var lt = 0u; lt < clen; lt = lt + 1u) {
+      for (var r = 0u; r < hd; r = r + 1u) {
+        scratch[saveBase + (lt * hd + r) * hd + col] = scratch[stBase + r * hd + col];
+      }
+      let t = cstart + lt;
+      let tok = b * p.seq + t;
+      let hi = tok * p.nh + h;
+      let decay = decPack[hi];
+      let bt = decPack[decStride + hi];
+      let qb = tok * inner + h * hd;
+      var pred = 0.0;
+      for (var r = 0u; r < hd; r = r + 1u) {
+        pred = pred + k[qb + r] * scratch[stBase + r * hd + col];
+      }
+      let err = bt * (v[qb + col] - decay * pred);
+      for (var r = 0u; r < hd; r = r + 1u) {
+        let idx = stBase + r * hd + col;
+        scratch[idx] = decay * scratch[idx] + k[qb + r] * err;
+      }
+    }
+  }
+  workgroupBarrier();
+
+  for (var lti = clen; lti > 0u; lti = lti - 1u) {
+    let lt = lti - 1u;
+    let t = cstart + lt;
+    let tok = b * p.seq + t;
+    let hi = tok * p.nh + h;
+    let decay = decPack[hi];
+    let bt = decPack[decStride + hi];
+    let qb = tok * inner + h * hd;
+    if (tid < hd) {
+      let col = tid;
+      let do_c = dO[qb + col];
+      var pred = 0.0;
+      var Dk = 0.0;
+      var qk = 0.0;
+      var gsum = 0.0;
+      for (var r = 0u; r < hd; r = r + 1u) {
+        let Sp = scratch[saveBase + (lt * hd + r) * hd + col];
+        let Dv = scratch[dBase + col * hd + r];
+        let kr = k[qb + r];
+        pred = pred + kr * Sp;
+        Dk = Dk + Dv * kr;
+        qk = qk + q[qb + r] * kr;
+        let G = Dv + q[qb + r] * do_c;
+        gsum = gsum + G * Sp;
+      }
+      let err = bt * (v[qb + col] - decay * pred);
+      let berr = Dk + do_c * qk;
+      sh0[col] = gsum;
+      sh1[col] = err;
+      sh2[col] = berr;
+      sh3[col] = pred;
+      out[outDvOff + qb + col] = bt * berr;
+    }
+    workgroupBarrier();
+    if (tid == 0u) {
+      var sumG = 0.0;
+      var sumBP = 0.0;
+      var sumBV = 0.0;
+      for (var c2 = 0u; c2 < hd; c2 = c2 + 1u) {
+        let berr = sh2[c2];
+        sumG = sumG + sh0[c2];
+        sumBP = sumBP + berr * sh3[c2];
+        sumBV = sumBV + berr * (v[qb + c2] - decay * sh3[c2]);
+      }
+      let ddecay = sumG - bt * sumBP;
+      let dbeta = sumBV;
+      let dDecayDa = decPack[2u * decStride + hi];
+      out[outDaOff + hi] = ddecay * dDecayDa;
+      out[outDbOff + hi] = dbeta * bt * (1.0 - bt);
+    }
+    if (tid < hd) {
+      let r = tid;
+      let qr = q[qb + r];
+      let kr = k[qb + r];
+      var dq = 0.0;
+      var dk = 0.0;
+      for (var c2 = 0u; c2 < hd; c2 = c2 + 1u) {
+        let do_c = dO[qb + c2];
+        let Sp = scratch[saveBase + (lt * hd + r) * hd + c2];
+        let Dv = scratch[dBase + c2 * hd + r];
+        let err = sh1[c2];
+        let berr = sh2[c2];
+        let Snew = decay * Sp + kr * err;
+        dq = dq + do_c * Snew;
+        let G = Dv + qr * do_c;
+        dk = dk + G * err - bt * decay * berr * Sp;
+        scratch[dBase + c2 * hd + r] = decay * G - kr * bt * decay * berr;
+      }
+      out[outDqOff + qb + r] = dq;
+      out[outDkOff + qb + r] = dk;
+    }
+    workgroupBarrier();
+  }
+}`,
 v17_delta_b_shared: `
 struct P { batch: u32, seq: u32, nh: u32, hd: u32, inner: u32, chunk: u32, nChunks: u32, pad: u32 };
 @group(0) @binding(0) var<uniform> p: P;
@@ -802,6 +949,47 @@ if (K && !K.prototype._v17BackwardPatched) {
       await this._run('v17_delta_b', [p, qn, kn, v, decPack, dO, scratch, outOwner, extCkpt], [heads])
     }
     if (!cachedCkpts) extCkpt.destroy()
+    p.destroy()
+    return { dq, dk, dv, dalpha, dbeta, owners: [scratch, outOwner, decPack] }
+  }
+  K.prototype.v17DeltaNetBackwardChunked = async function(qn, kn, v, alpha, beta, dO, batch, seq, nh, hd, chunkSize, cachedCkpts) {
+    const tokens = batch * seq
+    const inner = nh * hd
+    const heads = batch * nh
+    const chunk = Math.max(1, Math.min(seq, Math.floor(chunkSize || 256)))
+    const nChunks = Math.ceil(seq / chunk)
+    const matSize = hd * hd
+    const scratchFloats = heads * (chunk + 2) * matSize
+    const align64 = (n) => Math.ceil(n / 64) * 64
+    const outDkOff = align64(tokens * inner)
+    const outDvOff = align64(outDkOff + tokens * inner)
+    const outDaOff = align64(outDvOff + tokens * inner)
+    const outDbOff = align64(outDaOff + tokens * nh)
+    const outFloats = align64(outDbOff + tokens * nh)
+    const scratch = this.empty([scratchFloats])
+    const outOwner = this.empty([outFloats])
+    const mk = (off, shape) => {
+      const t = this.viewF32(outOwner, off, shape)
+      t._owner = outOwner
+      t.destroy = () => {}
+      return t
+    }
+    const dq = mk(0, [tokens, inner])
+    const dk = mk(outDkOff, [tokens, inner])
+    const dv = mk(outDvOff, [tokens, inner])
+    const dalpha = mk(outDaOff, [tokens, nh])
+    const dbeta = mk(outDbOff, [tokens, nh])
+    const decPack = await this.v17DecPack(alpha, beta, tokens * nh)
+    const p = this._uniform([[0, 'u32', batch], [4, 'u32', seq], [8, 'u32', nh], [12, 'u32', hd],
+      [16, 'u32', inner], [20, 'u32', chunk], [24, 'u32', nChunks], [28, 'u32', 0]], 32)
+    const u32 = new Uint32Array(8)
+    u32[0] = batch; u32[1] = seq; u32[2] = nh; u32[3] = hd
+    u32[4] = inner; u32[5] = chunk; u32[6] = nChunks
+    for (let ci = nChunks - 1; ci >= 0; ci--) {
+      u32[7] = ci
+      this.device.queue.writeBuffer(p, 0, u32)
+      await this._run('v17_delta_b_chunk', [p, qn, kn, v, decPack, dO, scratch, outOwner, cachedCkpts], [heads])
+    }
     p.destroy()
     return { dq, dk, dv, dalpha, dbeta, owners: [scratch, outOwner, decPack] }
   }
@@ -1239,8 +1427,11 @@ async function backward(kernels, weights, cache, opts = {}) {
     const onRes = await kernels.v17RmsNormBackward(o, oNormW, d_onorm, tokens * nh, hd, eps)
     kp(onRes.dx); kp(onRes.dgamma)
     await storeGrad(prefix + 'deltanet.o_norm.weight', onRes.dgamma)
-    const deltaRes = await kernels.v17DeltaNetBackward(qn, kn, vraw, alphaRaw, betaRaw, onRes.dx,
-      batch, seq, nh, hd, cfg.deltanetChunkSize || 64, lc.deltaCkpts || null)
+    const deltaRes = lc.deltaCkpts
+      ? await kernels.v17DeltaNetBackwardChunked(qn, kn, vraw, alphaRaw, betaRaw, onRes.dx,
+          batch, seq, nh, hd, 128, lc.deltaCkpts)
+      : await kernels.v17DeltaNetBackward(qn, kn, vraw, alphaRaw, betaRaw, onRes.dx,
+          batch, seq, nh, hd, cfg.deltanetChunkSize || 64, null)
     for (const owner of deltaRes.owners) kp(owner)
     const d_qraw = kp(await kernels.v17L2NormBackward(qraw, deltaRes.dq, tokens * nh, hd, 1e-6))
     const d_kraw = kp(await kernels.v17L2NormBackward(kraw, deltaRes.dk, tokens * nh, hd, 1e-6))

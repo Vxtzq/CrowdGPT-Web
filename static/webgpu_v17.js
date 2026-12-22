@@ -466,6 +466,60 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     out[vb] = acc;
   }
 }`,
+v17_delta_f_chunk: `
+struct P {
+  batch: u32, seq: u32, nh: u32, hd: u32, inner: u32,
+  decStride: u32, chunk: u32, capture: u32, cIndex: u32,
+  p9: u32, p10: u32, p11: u32
+};
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read> decPack: array<f32>;
+@group(0) @binding(5) var<storage, read_write> state: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+@group(0) @binding(7) var<storage, read_write> ckptOut: array<f32>;
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let c = lid.x;
+  if (c >= p.hd) { return; }
+  let cstart = p.cIndex * p.chunk;
+  if (cstart >= p.seq) { return; }
+  let b = wid.x / p.nh;
+  let h = wid.x % p.nh;
+  let baseState = wid.x * p.hd * p.hd;
+  if (p.capture != 0u) {
+    let nChunks = (p.seq + p.chunk - 1u) / p.chunk;
+    let baseCk = wid.x * nChunks * p.hd * p.hd + p.cIndex * p.hd * p.hd;
+    for (var r = 0u; r < p.hd; r = r + 1u) {
+      ckptOut[baseCk + r * p.hd + c] = state[baseState + r * p.hd + c];
+    }
+  }
+  let clen = min(p.chunk, p.seq - cstart);
+  for (var lt = 0u; lt < clen; lt = lt + 1u) {
+    let t = cstart + lt;
+    let tok = b * p.seq + t;
+    let hi = tok * p.nh + h;
+    let decay = decPack[hi];
+    let bt = decPack[p.decStride + hi];
+    let qb = tok * p.inner + h * p.hd;
+    let vb = qb + c;
+    var pred = 0.0;
+    for (var r = 0u; r < p.hd; r = r + 1u) {
+      pred = pred + k[qb + r] * state[baseState + r * p.hd + c];
+    }
+    let err = bt * (v[vb] - decay * pred);
+    var acc = 0.0;
+    for (var r = 0u; r < p.hd; r = r + 1u) {
+      let idx = baseState + r * p.hd + c;
+      let ns = decay * state[idx] + k[qb + r] * err;
+      state[idx] = ns;
+      acc = acc + q[qb + r] * ns;
+    }
+    out[vb] = acc;
+  }
+}`,
 }
 
 const K = window.CrowdGPTWebGPUKernels.Kernels
@@ -630,6 +684,35 @@ if (K && !K.prototype._v17Patched) {
     p.destroy()
     decPack.destroy()
     if (ckpts) out._ckpts = ckpts
+    return out
+  }
+  K.prototype.v17DeltaNetChunked = async function(qn, kn, v, alpha, beta, batch, seq, nh, hd, chunkSize = 256, capture = true) {
+    const tokens = batch * seq
+    const inner = nh * hd
+    const out = this.empty([tokens, inner])
+    const decStride = tokens * nh
+    const decPack = await this.v17DecPack(alpha, beta, decStride)
+    const chunk = Math.max(1, Math.min(seq, Math.floor(chunkSize || 256)))
+    const nChunks = Math.ceil(seq / chunk)
+    const state = this.tensor(new Float32Array(batch * nh * hd * hd), [batch * nh * hd * hd])
+    const ckpts = capture ? this.empty([batch * nh * nChunks * hd * hd]) : null
+    const ckptOut = ckpts || this.empty([1])
+    const p = this._uniform([[0, 'u32', batch], [4, 'u32', seq], [8, 'u32', nh], [12, 'u32', hd],
+      [16, 'u32', inner], [20, 'u32', decStride], [24, 'u32', chunk], [28, 'u32', capture ? 1 : 0],
+      [32, 'u32', 0], [36, 'u32', 0], [40, 'u32', 0], [44, 'u32', 0]], 48)
+    const u32 = new Uint32Array(12)
+    u32[0] = batch; u32[1] = seq; u32[2] = nh; u32[3] = hd
+    u32[4] = inner; u32[5] = decStride; u32[6] = chunk; u32[7] = capture ? 1 : 0
+    for (let ci = 0; ci < nChunks; ci++) {
+      u32[8] = ci
+      this.device.queue.writeBuffer(p, 0, u32)
+      await this._run('v17_delta_f_chunk', [p, qn, kn, v, decPack, state, out, ckptOut], [batch * nh, 1, 1])
+    }
+    p.destroy()
+    state.destroy()
+    decPack.destroy()
+    if (!ckpts) ckptOut.destroy()
+    else out._ckpts = ckpts
     return out
   }
   K.prototype._v17Patched = true
@@ -810,7 +893,7 @@ async function forward(kernels, weights, opts = {}) {
     const b2 = await kernels.v17Bias(braw, bbT, tokens, nh); braw.destroy()
     const qn = await kernels.v17L2Norm(qraw, tokens * nh, hd, 1e-6); qraw.destroy()
     const kn = await kernels.v17L2Norm(kraw, tokens * nh, hd, 1e-6); kraw.destroy()
-    const o = await kernels.v17DeltaNet(qn, kn, vraw, a2, b2, batch, seq, nh, hd, cache ? (cfg.deltanetChunkSize || 64) : 0)
+    const o = await kernels.v17DeltaNetChunked(qn, kn, vraw, a2, b2, batch, seq, nh, hd, 128, Boolean(cache))
     const deltaCkpts = o._ckpts || null
     if (deltaCkpts) delete o._ckpts
     qn.destroy(); kn.destroy(); vraw.destroy(); a2.destroy(); b2.destroy()

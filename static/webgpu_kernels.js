@@ -248,6 +248,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let mean = scratch[0] / f32(p.dim);
+  workgroupBarrier();
   var sq = 0.0;
   if (tid < p.dim) { let d0 = v0 - mean; sq = sq + d0 * d0; }
   if (tid + 256u < p.dim) { let d1 = v1 - mean; sq = sq + d1 * d1; }
@@ -299,6 +300,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let rowMax = scratch[0];
+  workgroupBarrier();
   var sum = 0.0;
   var e0 = 0.0; var e1 = 0.0; var e2 = 0.0; var e3 = 0.0;
   var e4 = 0.0; var e5 = 0.0; var e6 = 0.0; var e7 = 0.0;
@@ -620,6 +622,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let rowMax = scratch[0];
+  workgroupBarrier();
   var sum = 0.0;
   for (var i = tid; i < p.cols; i = i + 256u) {
     sum = sum + exp(logits[row * p.cols + i] - rowMax);
@@ -756,6 +759,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let mean = s1[0] / f32(p.dim);
+  workgroupBarrier();
   var sq = 0.0;
   for (var i = tid; i < p.dim; i = i + 256u) {
     let d = x[row * p.dim + i] - mean;
@@ -768,6 +772,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let inv = inverseSqrt(s1[0] / f32(p.dim) + p.eps);
+  workgroupBarrier();
   var sumDy = 0.0;
   var sumDyX = 0.0;
   for (var i = tid; i < p.dim; i = i + 256u) {
@@ -892,6 +897,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let rowMax = scratch[0];
+  workgroupBarrier();
   var sum = 0.0;
   for (var i = tid; i < p.cols; i = i + 256u) {
     sum = sum + exp(logits[row * p.cols + i] - rowMax);

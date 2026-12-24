@@ -1185,6 +1185,40 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
   v[wordIdx] = vWord;
   weights[wordIdx] = word;
 }`,
+  // Column sums of a packed bf16 [rows, dim] matrix. Each thread sums two neighbouring columns
+  // over one block of rows (Kahan sums, so the many small values keep their low bits).
+  colsum_bf16: `
+struct Params { rows: u32, dim: u32, rowsPerChunk: u32, chunks: u32 };
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+  let words = p.dim / 2u;
+  let t = id.x + id.y * (nw.x * 64u);
+  if (t >= words * p.chunks) { return; }
+  let col = t % words;
+  let chunk = t / words;
+  let r0 = chunk * p.rowsPerChunk;
+  let r1 = min(p.rows, r0 + p.rowsPerChunk);
+  var s0 = 0.0;
+  var c0 = 0.0;
+  var s1 = 0.0;
+  var c1 = 0.0;
+  for (var r = r0; r < r1; r = r + 1u) {
+    let w = src[r * words + col];
+    let y0 = bitcast<f32>(w << 16u) - c0;
+    let t0 = s0 + y0;
+    c0 = (t0 - s0) - y0;
+    s0 = t0;
+    let y1 = bitcast<f32>(w & 0xFFFF0000u) - c1;
+    let t1 = s1 + y1;
+    c1 = (t1 - s1) - y1;
+    s1 = t1;
+  }
+  out[chunk * p.dim + col * 2u] = s0;
+  out[chunk * p.dim + col * 2u + 1u] = s1;
+}`,
   sumsq_bf16: `
 struct Params { n: u32, outIndex: u32, pad0: u32, pad1: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
@@ -1890,6 +1924,24 @@ class Kernels {
     const p = this._uniform([[0, 'u32', n], [4, 'u32', outIndex]], 16)
     await this._run('sumsq_bf16', [p, src, out], [groups, 1, 1])
     p.destroy()
+  }
+
+  // Mean of every column of a packed bf16 [rows, dim] matrix, in float64. The GPU sums blocks
+  // of rows and the block sums are added up here.
+  async columnMeanBf16(src, rows, dim, chunks = 64) {
+    if (dim % 2 !== 0) throw new Error('columnMeanBf16 needs an even number of columns')
+    chunks = Math.max(1, Math.min(chunks, rows))
+    const rowsPerChunk = Math.ceil(rows / chunks)
+    const out = this.empty([chunks * dim])
+    const p = this._uniform([[0, 'u32', rows], [4, 'u32', dim], [8, 'u32', rowsPerChunk], [12, 'u32', chunks]], 16)
+    await this._run('colsum_bf16', [p, src, out], this._linearGroups(chunks * dim / 2))
+    p.destroy()
+    const parts = await out.read()
+    out.destroy()
+    const mean = new Float64Array(dim)
+    for (let k = 0; k < chunks; k++) for (let c = 0; c < dim; c++) mean[c] += parts[k * dim + c]
+    for (let c = 0; c < dim; c++) mean[c] /= rows
+    return mean
   }
 
   // acc (packed bf16) += src (f32), element by element, without an f32 copy of acc.

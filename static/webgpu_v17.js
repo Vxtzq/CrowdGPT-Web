@@ -727,6 +727,17 @@ function rawF32(kernels, store, name, length) {
   if (m.has(name)) return m.get(name)
   return null
 }
+// Embedding rows for these ids, plus the shift the trainer keeps when embShared is below 1. The
+// desktop takes (1 - embShared) of each step's change of the row mean off every row, so its
+// next forward looks up rows that already moved by that much (training/guard.py).
+async function shiftedEmbedding(kernels, store, ids, wte, rows, dim) {
+  const e = await kernels.embeddingBf16(ids, wte, rows, dim)
+  const shift = store?._embShift
+  if (!shift) return e
+  const out = await kernels.v17Bias(e, shift, rows, dim)
+  e.destroy()
+  return out
+}
 async function readBf16Values(kernels, store, name, shape) {
   const view = store.viewModel(name)
   const len = shape.reduce((a, b) => a * b, 1)
@@ -811,7 +822,7 @@ async function forward(kernels, weights, opts = {}) {
   if (ids.length !== tokens || targets.length !== tokens) throw new Error('input/target size mismatch')
   const idsTensor = kernels.u32Tensor(ids)
   const wte = modelStore.viewModel('embed_tokens.weight')
-  let x = await kernels.embeddingBf16(idsTensor, wte, tokens, dim)
+  let x = await shiftedEmbedding(kernels, modelStore, idsTensor, wte, tokens, dim)
   const cache = opts.returnCache ? { batch, seq, tokens, ids: Array.from(ids), targets: Array.from(targets), layers: [], _alive: [] } : null
   const keep = t => { if (cache && t) cache._alive = (cache._alive || []).concat([t]); return t }
   const [cos, sin] = ropeTablesV17(kernels, hd, seq, cfg.ropeTheta || 50000)
@@ -1066,6 +1077,6 @@ async function forward(kernels, weights, opts = {}) {
 }
 window.CrowdGPTWebGPUV17 = {
   forward, SHADERS, readBf16Values, vecF32, scalarBf16, ropeTablesV17, engramHashes,
-  normGamma, loopFilmGamma, linearGrid, rowGrid,
+  normGamma, loopFilmGamma, linearGrid, rowGrid, shiftedEmbedding,
 }
 }

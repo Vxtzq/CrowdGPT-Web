@@ -64,6 +64,32 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     acc = null
     state.windowMicro = 0
   }
+  // With embShared below 1 the desktop takes (1 - embShared) of each optimizer step's change of
+  // the embedding row mean off every row (training/guard.py). The trainer keeps that offset as one
+  // vector that the forward adds to the rows it looks up. The delta takes the same share of the
+  // mean off at the end, so only the training in between changes.
+  const embBeta = desktop && window.CrowdGPTWebGPUDelta?.embSharedBeta ? window.CrowdGPTWebGPUDelta.embSharedBeta(meta) : 1
+  let embBase = null
+  const pendingShifts = []
+  const embStore = () => (weights && (weights.model || weights)) || null
+  const embMean = () => kernels.columnMeanBf16(embStore().viewModel('embed_tokens.weight'), config.vocabSize, config.dim)
+  const setEmbShift = (vec) => {
+    const store = embStore()
+    if (!store) return
+    const old = store._embShift
+    if (vec) store._embShift = vec
+    else delete store._embShift
+    if (!old) return
+    if (!vec && state.busy) pendingShifts.push(old)
+    else { try { old.destroy() } catch {} }
+  }
+  const updateEmbShift = async () => {
+    if (!embBase) return
+    const mean = await embMean()
+    const shift = new Float32Array(config.dim)
+    for (let c = 0; c < shift.length; c++) shift[c] = -(1 - embBeta) * (mean[c] - embBase[c])
+    setEmbShift(kernels.tensor(shift, [config.dim]))
+  }
   let optimizer = null
   let tokenizer = null
   let ticker = 0
@@ -181,6 +207,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       if (state.windowMicro >= accumSteps || state.step + 1 >= state.totalSteps) {
         phaseLog('Backward pass done; updating weights.')
         const lrScale = warmupSteps > 0 ? Math.min(1, (state.applied + 1) / warmupSteps) : 1
+        if (embBeta < 1 && !embBase) embBase = await embMean()
         const res = await opt.step(acc.grads, acc.wteRows, acc.engramRows, {
           config, lr, yield: yieldUi, desktop: true, clipNorm: 1, lrScale,
           gradScale: 1 / (rows.length * state.windowMicro),
@@ -194,6 +221,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           if (state.skipped >= NONFINITE_LIMIT) throw new Error('Too many non-finite gradient steps.')
         } else {
           state.applied += 1
+          if (embBeta < 1) await updateEmbShift()
         }
       }
     }
@@ -354,6 +382,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     } finally {
       state.busy = false
       while (pendingOptimizers.length) disposeOptimizer(pendingOptimizers.shift(), true)
+      while (pendingShifts.length) { try { pendingShifts.shift().destroy() } catch {} }
     }
     if (completed) {
       state.running = false
@@ -465,6 +494,8 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       state.applied = 0
       state.skipped = 0
       dropAcc()
+      embBase = null
+      setEmbShift(null)
       let disposal = Promise.resolve()
       if (optimizer) {
         const opt = optimizer

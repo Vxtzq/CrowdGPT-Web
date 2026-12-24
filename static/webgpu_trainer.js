@@ -3,6 +3,17 @@
 const DEFAULT_LR = 1e-4
 const DEFAULT_STEPS = 20
 
+// Text for the page in the chosen language (i18n.js), or the English key without it.
+const tr = (key, vars) => window.CrowdGPTI18N
+  ? window.CrowdGPTI18N.t(key, vars)
+  : String(key).replace(/\{(\w+)\}/g, (_, k) => (vars && vars[k] !== undefined ? vars[k] : `{${k}}`))
+// A number written the way the page language does it.
+const fmtNum = (n, digits = 0) => {
+  const v = Number(n) || 0
+  try { return v.toLocaleString(document.documentElement.lang || 'en', { minimumFractionDigits: digits, maximumFractionDigits: digits }) }
+  catch { return v.toFixed(digits) }
+}
+
 function concatBatch(rows, tokens, seq) {
   const out = new Uint32Array(tokens * seq)
   for (let b = 0; b < rows.length; b++) out.set(rows[b], b * seq)
@@ -241,7 +252,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         if (myGeneration !== generation) return { cancelled: true }
         if (res.skipped) {
           state.skipped += 1
-          window.CrowdGPTBrowserTrainer?.update({ log: `Non-finite gradients at step ${state.step + 1}: optimizer step skipped (${state.skipped}/${NONFINITE_LIMIT}).` })
+          window.CrowdGPTBrowserTrainer?.update({ log: tr('Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).', { n: state.step + 1, skipped: state.skipped, limit: NONFINITE_LIMIT }) })
           if (state.skipped >= NONFINITE_LIMIT) throw new Error('Too many non-finite gradient steps.')
         } else {
           state.applied += 1
@@ -305,12 +316,12 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     const variance = count ? Math.max(0, state.lossSq / count - mean * mean) : 0
     const ui = () => window.CrowdGPTBrowserTrainer
     ui()?.showProgress?.({
-      kicker: 'Finishing task',
-      title: 'Building sparse delta',
-      detail: 'Packing your training progress for the coordinator...',
+      kicker: tr('Finishing task'),
+      title: tr('Building sparse delta'),
+      detail: tr('Packing your training progress for the coordinator...'),
       pct: 0,
     })
-    ui()?.update?.({ log: 'Building sparse delta…' })
+    ui()?.update?.({ log: tr('Building sparse delta…') })
     try {
       // An error from the last steps can still be on its way. Wait for it, so that no delta is
       // built from weights the GPU did not really update.
@@ -331,28 +342,32 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           if (!p || !p.total) return
           const pct = Math.min(95, Math.round(100 * Number(p.loaded || 0) / Number(p.total)))
           ui()?.updateProgress?.({
-            kicker: 'Finishing task',
-            title: 'Building sparse delta',
-            detail: `${pct}% of the model compared`,
+            kicker: tr('Finishing task'),
+            title: tr('Building sparse delta'),
+            detail: tr('{pct}% of the model compared', { pct }),
             pct,
           })
         },
       })
-      const mb = (file.bytes.length / 1048576).toFixed(2)
+      const mb = fmtNum(file.bytes.length / 1048576, 2)
       ui()?.update({
-        log: `Uploading sparse delta (${mb} MB, ${file.header.baseCount.toLocaleString('en-US')} entries)…`,
+        log: tr('Uploading sparse delta ({mb} MB, {entries} entries)…', { mb, entries: fmtNum(file.header.baseCount) }),
       })
       ui()?.updateProgress?.({
-        kicker: 'Finishing task',
-        title: 'Uploading sparse delta',
-        detail: `Sending ${mb} MB to the coordinator...`,
+        kicker: tr('Finishing task'),
+        title: tr('Uploading sparse delta'),
+        detail: tr('Sending {mb} MB to the coordinator...', { mb }),
         pct: 0,
       })
       checkGpu()
       const resp = await client.submitDelta(file.bytes, file.header, {
         onProgress(p) {
           if (p?.phase === 'retry') {
-            ui()?.update({ log: `Coordinator busy (${p.status ? `HTTP ${p.status}` : 'no answer'}), trying again in ${p.waitS} s.` })
+            ui()?.update({
+              log: p.status
+                ? tr('Coordinator busy (HTTP {status}), trying again in {s} s.', { status: p.status, s: p.waitS })
+                : tr('Coordinator busy (no answer), trying again in {s} s.', { s: p.waitS }),
+            })
             return
           }
           const phase = p?.phase || 'upload'
@@ -363,13 +378,13 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           const chunks = Math.max(1, Number(p?.chunks || 1))
           const index = Math.min(Number(p?.index || 0), chunks)
           ui()?.updateProgress?.({
-            kicker: 'Finishing task',
-            title: finalizing ? 'Finalizing delta upload' : 'Uploading sparse delta',
+            kicker: tr('Finishing task'),
+            title: finalizing ? tr('Finalizing delta upload') : tr('Uploading sparse delta'),
             detail: initializing
-              ? `Preparing upload of ${mb} MB...`
+              ? tr('Preparing upload of {mb} MB...', { mb })
               : finalizing
-                ? 'Waiting for the coordinator to finish receiving your contribution...'
-                : `Sending ${mb} MB (${index}/${chunks})...`,
+                ? tr('Waiting for the coordinator to finish receiving your contribution...')
+                : tr('Sending {mb} MB ({index}/{chunks})...', { mb, index, chunks }),
             pct: finalizing ? 99 : initializing ? 0 : Math.min(98, rawPct),
           })
         },
@@ -377,12 +392,12 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       state.uploaded = true
       const duplicate = resp && resp.duplicate
       ui()?.update({
-        log: duplicate ? `Delta not counted again (${resp.reason || 'duplicate'}).` : 'Delta submitted to the coordinator.',
+        log: duplicate ? tr('Delta not counted again ({reason}).', { reason: resp.reason || 'duplicate' }) : tr('Delta submitted to the coordinator.'),
       })
       ui()?.updateProgress?.({
-        kicker: 'Done',
-        title: 'Delta sent!',
-        detail: 'Your contribution is in. Thanks for training CrowdGPT in your browser!',
+        kicker: tr('Done'),
+        title: tr('Delta sent'),
+        detail: tr('Your delta is in. Thanks for training CrowdGPT.'),
         pct: 100,
       })
       setTimeout(() => ui()?.hideProgress?.(), 2200)
@@ -391,7 +406,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       ui()?.hideProgress?.()
       if (e?.gpuError) window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: e.message } }))
       const detail = typeof e?.detail === 'string' ? e.detail : (e?.detail ? JSON.stringify(e.detail) : '')
-      window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}${detail ? ` ${detail}` : ''}` })
+      window.CrowdGPTBrowserTrainer?.update({ log: tr('Delta upload failed. {message}', { message: `${e.message}${detail ? ` ${detail}` : ''}` }) })
       console.error('Delta upload failed:', e)
       return 'failed'
     }
@@ -477,7 +492,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       state.spent = true
       client?.stopHeartbeat?.()
       if (ticker) { clearInterval(ticker); ticker = 0 }
-      window.CrowdGPTBrowserTrainer?.update({ status: 'failed', tps: 0, log: `Training failed: ${failed.message}` })
+      window.CrowdGPTBrowserTrainer?.update({ status: 'failed', tps: 0, log: tr('Training failed: {message}', { message: failed.message }) })
       window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: failed.message || String(failed) } }))
       console.error('WebGPU training failed:', failed)
       await releaseGpuState()
@@ -493,7 +508,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         totalSteps: state.totalSteps,
         elapsed: state.elapsed,
         tps: 0,
-        log: 'WebGPU training task complete.',
+        log: tr('WebGPU training task complete.'),
       })
       const result = await uploadDelta()
       client?.stopHeartbeat?.()
@@ -538,7 +553,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         vramTotal: gpu.vramTotal || 12,
         precision: 'fp32',
         adapter: gpu.name,
-        log: 'WebGPU training started.',
+        log: tr('WebGPU training started.'),
       })
       if (!tokenizer && window.CrowdGPTWebGPUTokenizer) {
         const isV17 = config.v17 || window.CrowdGPTWebGPUModel.isV17Config(config)
@@ -570,7 +585,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         step: state.step,
         totalSteps: state.totalSteps,
         elapsed: state.elapsed,
-        log: 'WebGPU training paused.',
+        log: tr('WebGPU training paused.'),
       })
     },
     resume() {
@@ -581,7 +596,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         step: state.step,
         totalSteps: state.totalSteps,
         elapsed: state.elapsed,
-        log: 'WebGPU training resumed.',
+        log: tr('WebGPU training resumed.'),
       })
       return loop()
     },

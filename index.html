@@ -57,9 +57,9 @@
 <p class="login-sub" data-i18n="Create your account.">Create your account.</p>
 <form id="register-form" onsubmit="return false">
 <label class="tr-fg"><span data-i18n="Server address">Server address</span><input type="text" id="reg-server" value="https://server.crowdgpt.net" autocomplete="url" spellcheck="false"></label>
-<label class="tr-fg"><span data-i18n="Username">Username</span><input type="text" id="reg-user" autocomplete="username" required minlength="3" maxlength="20"></label>
+<label class="tr-fg"><span data-i18n="Username">Username</span><input type="text" id="reg-user" autocomplete="username" required minlength="3" maxlength="20" pattern="[\p{L}\p{N}_\-]+" title="Usernames are 3 to 20 letters, digits, _ or -." data-i18n-title="Usernames are 3 to 20 letters, digits, _ or -."></label>
 <label class="tr-fg"><span data-i18n="Email">Email</span><input type="email" id="reg-email" autocomplete="email" required></label>
-<label class="tr-fg"><span data-i18n="Password">Password</span><input type="password" id="reg-pass" autocomplete="new-password" required></label>
+<label class="tr-fg"><span data-i18n="Password">Password</span><input type="password" id="reg-pass" autocomplete="new-password" required minlength="8"></label>
 <label class="tr-remember"><input type="checkbox" id="reg-remember" checked><span data-i18n="Remember me">Remember me</span></label>
 <div class="tr-error-box" id="reg-error" hidden></div>
 <button class="press tr-auth-btn" id="btn-register" type="submit" data-i18n="Create account">Create account</button>
@@ -88,7 +88,7 @@
 <li><span data-i18n="Open a terminal and run this command (it opens a separate Chrome window):">Open a terminal and run this command (it opens a separate Chrome window):</span>
 <div class="code tr-code"><div class="code-top"><span data-i18n="Terminal">Terminal</span><button type="button" class="copy" id="copy-linux-cmd" aria-label="Copy command" data-i18n-aria-label="Copy command"><span id="copy-linux-label" data-i18n="Copy">Copy</span></button></div><pre tabindex="0" class="wrap"><code id="linux-cmd">google-chrome --user-data-dir="$HOME/.config/chrome-webgpu" --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan https://train.crowdgpt.net/</code></pre></div>
 </li>
-<li><span data-i18n="Sign in to CrowdGPT. Device - Adapter should show your GPU instead of SwiftShader.">Sign in to CrowdGPT. Device - Adapter should show your GPU instead of SwiftShader.</span></li>
+<li><span data-i18n="Sign in to CrowdGPT. In the Device card, Adapter should show your GPU instead of SwiftShader.">Sign in to CrowdGPT. In the Device card, Adapter should show your GPU instead of SwiftShader.</span></li>
 </ol>
 <div class="tr-setup-foot"><span data-i18n="Or use the desktop app:">Or use the desktop app:</span> <a class="plain-button" href="https://www.crowdgpt.net/install/" data-i18n="Download the app">Download the app</a></div>
 </div>
@@ -96,7 +96,7 @@
 <section class="tr-intro">
 <div>
 <h1 data-i18n="Train from a browser tab.">Train from a browser tab.</h1>
-<p class="tr-lead" data-i18n="No install and no terminal. Prepare a task to load a dataset slice and base weights, then Start runs the real WebGPU forward, backward and AdamW. At the end, the sparse delta is built and uploaded to the coordinator.">No install and no terminal. Prepare a task to load a dataset slice and base weights, then Start runs the real WebGPU forward, backward and AdamW. At the end, the sparse delta is built and uploaded to the coordinator.</p>
+<p class="tr-lead" data-i18n="Press Start and this tab gets a task, downloads the data and weights, trains on your GPU with WebGPU, then sends the sparse delta to the coordinator.">Press Start and this tab gets a task, downloads the data and weights, trains on your GPU with WebGPU, then sends the sparse delta to the coordinator.</p>
 </div>
 <div class="tr-backend-note" aria-live="polite">
 <div>
@@ -118,15 +118,15 @@
 
 <div class="tr-progress">
 <div class="tr-row-label"><span id="phase-label" data-i18n="Task progress">Task progress</span><span id="progress-number">0%</span></div>
-<div class="tr-track"><i id="progress-fill"></i></div>
-<div class="tr-row-meta"><span id="progress-step">Step 0 of 120</span><span id="progress-time">No task running</span></div>
+<div class="tr-track" id="progress-track" role="progressbar" aria-labelledby="phase-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="progress-fill"></i></div>
+<div class="tr-row-meta"><span id="progress-step"></span><span id="progress-time">No task running</span></div>
 </div>
 
 <dl class="tr-metrics">
-<div><dt data-i18n="Throughput">Throughput</dt><dd><span id="metric-tps">0</span><small>tok/s</small></dd></div>
+<div><dt data-i18n="Throughput">Throughput</dt><dd><span id="metric-tps">0</span><small data-i18n="tok/s">tok/s</small></dd></div>
 <div><dt data-i18n="Training loss">Training loss</dt><dd><span id="metric-loss">–</span></dd></div>
-<div><dt data-i18n="VRAM">VRAM</dt><dd><span id="metric-vram">0.0</span><small>GB</small></dd></div>
-<div><dt data-i18n="Tokens trained">Tokens trained</dt><dd><span id="metric-tokens">0</span><small>tok</small></dd></div>
+<div><dt data-i18n="VRAM">VRAM</dt><dd><span id="metric-vram">0.0</span><small data-i18n="GB">GB</small></dd></div>
+<div><dt data-i18n="Tokens trained">Tokens trained</dt><dd><span id="metric-tokens">0</span><small data-i18n="tok">tok</small></dd></div>
 </dl>
 
 <div class="tr-chart-block">
@@ -141,7 +141,7 @@
 <button class="press" id="btn-start" type="button" data-i18n="Start training">Start training</button>
 <button class="press line" id="btn-pause" type="button" disabled data-i18n="Pause">Pause</button>
 <button class="plain-button" id="btn-reset" type="button" disabled data-i18n="Reset">Reset</button>
-<p class="tr-control-note" id="control-note" data-i18n="Trains locally on your GPU. Only task data and the sparse delta leave this tab.">Trains locally on your GPU. Only task data and the sparse delta leave this tab.</p>
+<p class="tr-control-note" id="control-note" data-i18n="Training runs on your GPU in this tab. The coordinator gets the trained delta, your GPU name, speed and VRAM budget, a random device ID, and your account if you are signed in.">Training runs on your GPU in this tab. The coordinator gets the trained delta, your GPU name, speed and VRAM budget, a random device ID, and your account if you are signed in.</p>
 </div>
 </section>
 
@@ -159,7 +159,7 @@
 </dl>
 <div class="tr-data-progress">
 <div class="tr-row-label"><span id="data-progress-label">Download</span><span id="data-progress-pct">0%</span></div>
-<div class="tr-track tr-track-slim"><i id="data-progress-fill"></i></div>
+<div class="tr-track tr-track-slim" id="data-progress-track" role="progressbar" aria-labelledby="data-progress-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="data-progress-fill"></i></div>
 </div>
 <p class="tr-small" data-i18n="Start training fetches a task, waits for a WebGPU slot, downloads the dataset slice and base weights, then trains.">Start training fetches a task, waits for a WebGPU slot, downloads the dataset slice and base weights, then trains.</p>
 </section>
@@ -176,7 +176,7 @@
 <div id="prediction-body" hidden>
 <p class="tr-prompt"><span id="pred-prompt"></span> <span class="tr-caret" aria-hidden="true"></span></p>
 <ol class="tr-candidates" id="candidates"></ol>
-<p class="tr-small" data-i18n="The connected trainer will stream these cards as it steps.">The connected trainer will stream these cards as it steps.</p>
+<p class="tr-small" data-i18n="The model's top guesses for the next token, updated after each step.">The model's top guesses for the next token, updated after each step.</p>
 </div>
 <p class="tr-empty-note" id="prediction-empty" data-i18n="Start training to see what the model is guessing.">Start training to see what the model is guessing.</p>
 </section>
@@ -189,21 +189,21 @@
 <dl class="tr-device-list">
 <div><dt data-i18n="Backend">Backend</dt><dd>WebGPU</dd></div>
 <div><dt data-i18n="Adapter">Adapter</dt><dd id="device-adapter" data-i18n="Not connected">Not connected</dd></div>
-<div><dt data-i18n="VRAM budget">VRAM budget</dt><dd><select id="vram-mode" class="tr-mini-select" aria-label="VRAM budget" data-i18n-aria-label="VRAM budget"><option value="6">6 GB</option><option value="8">8 GB</option><option value="10">10 GB</option><option value="12">12 GB</option></select></dd></div>
+<div><dt data-i18n="VRAM budget">VRAM budget</dt><dd><select id="vram-mode" class="tr-mini-select" aria-label="VRAM budget" data-i18n-aria-label="VRAM budget"><option value="6" data-i18n="6 GB">6 GB</option><option value="8" data-i18n="8 GB">8 GB</option><option value="10" data-i18n="10 GB">10 GB</option><option value="12" data-i18n="12 GB">12 GB</option></select></dd></div>
 <div><dt data-i18n="Precision">Precision</dt><dd id="device-precision">fp32</dd></div>
 <div><dt data-i18n="Uptime">Uptime</dt><dd id="device-uptime">0:00</dd></div>
 </dl>
 <div class="tr-vram">
-<div class="tr-row-label"><span data-i18n="VRAM">VRAM</span><span id="vram-label">0.0 / 12.0 GB</span></div>
-<div class="tr-track tr-track-slim" id="vram-track"><i id="vram-fill"></i></div>
+<div class="tr-row-label"><span id="vram-title" data-i18n="VRAM">VRAM</span><span id="vram-label">0.0 of 8 GB budget</span></div>
+<div class="tr-track tr-track-slim" id="vram-track" role="progressbar" aria-labelledby="vram-title" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="vram-fill"></i></div>
 </div>
 </section>
 
 <section class="card tr-card tr-activity" aria-labelledby="activity-title">
 <div class="tr-panel-head"><h3 id="activity-title" data-i18n="Activity">Activity</h3></div>
-<ul class="tr-log" id="activity">
-<li><time>now</time><span data-i18n="Browser trainer loaded (build 20261223-10).">Browser trainer loaded (build 20261223-10).</span></li>
-<li><time>now</time><span data-i18n="WebGPU backend not connected.">WebGPU backend not connected.</span></li>
+<ul class="tr-log" id="activity" role="log" aria-live="polite">
+<li><time data-i18n="now">now</time><span data-i18n="Browser trainer loaded (build 20261223-10).">Browser trainer loaded (build 20261223-10).</span></li>
+<li><time data-i18n="now">now</time><span data-i18n="WebGPU backend not connected.">WebGPU backend not connected.</span></li>
 </ul>
 </section>
 </aside>
@@ -212,7 +212,7 @@
 
 <footer class="tr-foot tr-foot-global">
 <a href="https://www.crowdgpt.net/" data-i18n="← Back to CrowdGPT">← Back to CrowdGPT</a>
-<span data-i18n="Build 20261223-10. Free software under GPL-3.0. No cookies, no uploads.">Build 20261223-10. Free software under GPL-3.0. No cookies, no uploads.</span>
+<span data-i18n="Build 20261223-10. Free software under GPL-3.0. No cookies. This browser keeps your sign-in, settings, a random device ID and about 2 GB of model files.">Build 20261223-10. Free software under GPL-3.0. No cookies. This browser keeps your sign-in, settings, a random device ID and about 2 GB of model files.</span>
 </footer>
 <div id="progress-modal" class="tr-modal tr-progress-modal" hidden>
 <div class="card tr-modal-card tr-progress-card" role="status" aria-live="polite" aria-atomic="true">
@@ -226,10 +226,10 @@
 </div>
 </div>
 <div id="crash-modal" class="tr-modal" hidden>
-<div class="card tr-modal-card" role="dialog" aria-modal="true" aria-labelledby="crash-title">
+<div class="card tr-modal-card" role="alertdialog" aria-modal="true" aria-labelledby="crash-title" aria-describedby="crash-text">
 <p class="tr-kicker" data-i18n="Training stopped">Training stopped</p>
-<h2 id="crash-title" data-i18n="Uh-oh, your machine doesn't seem powerful enough for the CrowdGPT browser trainer.">Uh-oh, your machine doesn't seem powerful enough for the CrowdGPT browser trainer.</h2>
-<p class="tr-modal-text" data-i18n="Make sure your GPU has at least 8 GB of VRAM. If it keeps crashing, use the desktop app.">Make sure your GPU has at least 8 GB of VRAM. If it keeps crashing, use the desktop app.</p>
+<h2 id="crash-title" data-i18n="The GPU stopped responding.">The GPU stopped responding.</h2>
+<p class="tr-modal-text" id="crash-text" data-i18n="Try a lower VRAM budget, close other apps that use the GPU and reload the page. If it keeps happening, try the desktop app.">Try a lower VRAM budget, close other apps that use the GPU and reload the page. If it keeps happening, try the desktop app.</p>
 <p class="tr-modal-detail" id="crash-detail" hidden></p>
 <div class="tr-modal-actions">
 <a class="press" href="https://www.crowdgpt.net/install/" data-i18n="Download the app">Download the app</a>

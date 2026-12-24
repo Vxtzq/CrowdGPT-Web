@@ -13,7 +13,8 @@ const candidates = []
 const state = {
   status: 'idle',
   step: 0,
-  totalSteps: TOTAL_STEPS,
+  // 0 until a task says how many steps it has
+  totalSteps: 0,
   elapsed: 0,
   points: [],
   tps: 0,
@@ -92,6 +93,12 @@ function fmtTime(seconds) {
   const s = Math.max(0, Math.floor(seconds))
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
+// A number written the way the page language does it (80,659 in English is 80.659 in German).
+function fmtNum(n, digits = 0) {
+  const v = Number(n) || 0
+  try { return v.toLocaleString(document.documentElement.lang || 'en', { minimumFractionDigits: digits, maximumFractionDigits: digits }) }
+  catch { return v.toFixed(digits) }
+}
 function clock() {
   return new Date().toTimeString().slice(0, 8)
 }
@@ -108,20 +115,53 @@ window.addEventListener('unhandledrejection', ev => {
   if (e?.name === 'AbortError') return
   log(t('Error: {message}', { message: errorText(e) }))
 })
-function showCrashModal(detail = '') {
+// The crash dialog is only for a GPU that ran out of memory or stopped responding. Any other
+// failure is not about the hardware, so it goes to the log and the note under the buttons.
+function crashKind(message) {
+  const text = String(message || '')
+  if (/device (?:was |is |has been )?lost|device removed|device hung/i.test(text)) return 'lost'
+  if (/out of memory|out_of_device_memory|outofmemory|not enough memory|createBuffer/i.test(text)) return 'memory'
+  // An out-of-memory error event from the device counts too, when the backend keeps one.
+  if (gpu?.gpuError?.kind === 'out-of-memory') return 'memory'
+  return null
+}
+const CRASH_TITLES = { memory: 'The GPU ran out of memory.', lost: 'The GPU stopped responding.' }
+let crashReturnFocus = null
+// While the dialog is open, Tab and screen readers stay out of the page behind it.
+function setPageInert(on) {
+  for (const sel of ['.tr-top', '#login-view', '#trainer', '.tr-foot-global']) {
+    const el = $(sel); if (el) el.inert = on
+  }
+}
+function showGpuCrash(message) {
+  const kind = crashKind(message)
+  if (kind) showCrashModal(message, kind)
+}
+function showCrashModal(detail = '', kind = 'lost') {
   const modal = $('#crash-modal')
   if (!modal) return
+  const title = $('#crash-title')
+  const key = CRASH_TITLES[kind] || CRASH_TITLES.lost
+  // data-i18n keeps the title in the chosen language if the language changes while it is open
+  if (title) { title.setAttribute('data-i18n', key); title.textContent = t(key) }
   const detailEl = $('#crash-detail')
   if (detailEl) {
     detailEl.textContent = detail ? String(detail) : ''
     detailEl.hidden = !detail
   }
+  if (modal.hidden) crashReturnFocus = document.activeElement
   modal.hidden = false
+  setPageInert(true)
   $('#crash-close')?.focus()
 }
 function hideCrashModal() {
   const modal = $('#crash-modal')
-  if (modal) modal.hidden = true
+  if (!modal || modal.hidden) return
+  modal.hidden = true
+  setPageInert(false)
+  const back = crashReturnFocus
+  crashReturnFocus = null
+  if (back && typeof back.focus === 'function') back.focus()
 }
 window.addEventListener('crowdgpt-gpu-lost', ev => {
   const reason = ev?.detail?.message || t('unknown reason')
@@ -139,7 +179,7 @@ window.addEventListener('crowdgpt-gpu-lost', ev => {
     }
     if (active) window.CrowdGPTBrowserTrainer?.update({ status: 'failed' })
   }
-  showCrashModal(reason)
+  showCrashModal(reason, 'lost')
 })
 window.addEventListener('pagehide', () => releaseOpenTask({ keepalive: true }))
 window.addEventListener('beforeunload', ev => {
@@ -148,8 +188,19 @@ window.addEventListener('beforeunload', ev => {
   ev.returnValue = ''
 })
 window.addEventListener('crowdgpt-training-failed', ev => {
-  showCrashModal(ev?.detail?.message || '')
+  showGpuCrash(ev?.detail?.message || '')
 })
+// Error lines also go to the note under the buttons. A translated line has no English word like
+// "failed" in it, so it is known by how its template starts in the current language.
+const ERROR_KEYS = ['Error: {message}', 'GPU device lost: {reason}', 'Task preparation failed: {message}', 'Training failed: {message}', 'WebGPU unavailable: {message}', 'Delta upload failed. {message}']
+function isErrorLine(message) {
+  const text = String(message)
+  if (/unsafe attempt|failed|error|network error|device lost/i.test(text)) return true
+  return ERROR_KEYS.some(key => {
+    const head = t(key).split('{')[0]
+    return head.length > 0 && text.startsWith(head)
+  })
+}
 function log(message) {
   const list = $('#activity')
   const li = document.createElement('li')
@@ -158,7 +209,7 @@ function log(message) {
   li.append(time, text)
   list.prepend(li)
   while (list.children.length > 5) list.lastElementChild.remove()
-  if (/unsafe attempt|failed|error|network error|device lost/i.test(String(message))) {
+  if (isErrorLine(message)) {
     const note = $('#control-note')
     if (note) note.textContent = message
   }
@@ -195,6 +246,8 @@ function setStatus(status) {
     pause.disabled = true; pause.textContent = t('Pause')
     reset.disabled = false
   }
+  if (status === 'done' && state.loss != null) setLossNote('Final loss {loss}', { loss: state.loss.toFixed(3) })
+  else if (status !== 'done' && lossNoteState.key !== 'Live curve during training') setLossNote('Live curve during training')
   syncTrainLock()
 }
 function fmtCount(n) {
@@ -208,7 +261,8 @@ function renderMetrics() {
   const pct = state.totalSteps ? Math.min(100, Math.round(100 * state.step / state.totalSteps)) : 0
   $('#progress-number').textContent = `${pct}%`
   $('#progress-fill').style.width = `${pct}%`
-  $('#progress-step').textContent = t('Step {n} of {total}', { n: state.step, total: state.totalSteps })
+  $('#progress-track')?.setAttribute('aria-valuenow', String(pct))
+  $('#progress-step').textContent = state.totalSteps ? t('Step {n} of {total}', { n: state.step, total: state.totalSteps }) : ''
   const perStep = state.step > 0 ? state.elapsed / state.step : 0
   $('#progress-time').textContent = state.status === 'running'
     ? (perStep ? t('About {time} left', { time: fmtTime(Math.max(0, (state.totalSteps - state.step) * perStep)) }) : t('Running…'))
@@ -216,19 +270,23 @@ function renderMetrics() {
       : state.status === 'uploading' ? t('Sending the delta')
         : state.status === 'done' ? t('Task finished')
           : state.status === 'failed' ? t('Training stopped') : t('No task running')
-  $('#metric-tps').textContent = state.tps ? Math.round(state.tps).toLocaleString('en-US') : '0'
+  $('#metric-tps').textContent = state.tps ? fmtNum(state.tps) : '0'
   $('#metric-loss').textContent = state.loss == null ? '–' : state.loss.toFixed(3)
   const live = Number(state.vram) || 0
   const peak = Math.max(live, Number(state.vramPeak) || 0, Number(gpu?.vramPeakGb) || 0)
   const budget = Math.max(1, Number(state.vramBudget) || 8)
-  const gpuTotal = Number(state.vramTotal) || 0
+  // WebGPU does not tell how much VRAM the card has, so the bar is measured against the budget.
   $('#metric-vram').textContent = peak.toFixed(1)
-  $('#metric-vram').title = `${t('Peak WebGPU buffers allocated by the trainer')} (${live.toFixed(1)} GB live${gpuTotal ? `, ${gpuTotal.toFixed(1)} GB GPU` : ''})`
+  $('#metric-vram').title = t('Peak WebGPU buffers allocated by the trainer ({live} GB now)', { live: live.toFixed(1) })
   $('#metric-tokens').textContent = fmtCount(state.tokens)
-  $('#metric-tokens').title = `${Math.round(state.tokens).toLocaleString('en-US')} tokens`
-  $('#vram-label').textContent = t('{used} / {total} GB', { used: peak.toFixed(1), total: budget.toFixed(1) })
-  $('#vram-label').title = `${t('Peak WebGPU buffers')} / ${t('VRAM budget')} (${live.toFixed(1)} GB live)`
+  $('#metric-tokens').title = t('{n} tokens', { n: fmtNum(state.tokens) })
+  const vramText = t('{used} of {budget} GB budget', { used: peak.toFixed(1), budget })
+  const vramPct = Math.min(100, Math.round(peak / budget * 100))
+  $('#vram-label').textContent = vramText
+  $('#vram-label').title = t('Peak WebGPU buffers against the VRAM budget ({live} GB now)', { live: live.toFixed(1) })
   $('#vram-track').hidden = !budget
+  $('#vram-track').setAttribute('aria-valuenow', String(vramPct))
+  $('#vram-track').setAttribute('aria-valuetext', vramText)
   $('#vram-fill').style.width = budget ? `${Math.min(100, peak / budget * 100)}%` : '0%'
   $('#device-precision').textContent = state.precision || 'fp32'
   $('#device-uptime').textContent = fmtTime(state.elapsed)
@@ -284,7 +342,7 @@ function renderChart() {
   const lo = Math.floor((minV - pad) * 2) / 2
   const hi = Math.ceil((maxV + pad) * 2) / 2
   const span = Math.max(0.5, hi - lo)
-  const x = i => left + (pts.length <= 1 ? 0 : (i / (state.totalSteps - 1)) * (w - left - right))
+  const x = i => left + (pts.length <= 1 ? 0 : (i / Math.max(1, state.totalSteps - 1)) * (w - left - right))
   const y = v => top + ((hi - v) / span) * (h - top - bottom)
   const add = (tag, attrs = {}, text) => {
     const e = document.createElementNS(NS, tag)
@@ -302,7 +360,7 @@ function renderChart() {
   add('line', { x1: left, y1: top, x2: left, y2: h - bottom, class: 'tr-axis-line' })
   add('line', { x1: left, y1: h - bottom, x2: w - right, y2: h - bottom, class: 'tr-axis-line' })
   add('text', { x: left, y: h - 7 }, '0')
-  add('text', { x: w - right, y: h - 7, 'text-anchor': 'end' }, t('step {n}', { n: state.totalSteps }))
+  if (state.totalSteps) add('text', { x: w - right, y: h - 7, 'text-anchor': 'end' }, t('step {n}', { n: state.totalSteps }))
   if (pts.length) {
     const d = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.loss).toFixed(1)}`).join(' ')
     add('path', { d, class: 'tr-loss-line' })
@@ -347,6 +405,7 @@ function nextRand() {
 }
 function tick() {
   if (state.status !== 'running') return
+  if (!state.totalSteps) state.totalSteps = TOTAL_STEPS
   state.step = Math.min(state.totalSteps, state.step + 2)
   state.elapsed += 0.6
   const progress = state.step / state.totalSteps
@@ -434,6 +493,20 @@ function showUnsupported(software = false) {
     const el = $(sel); if (el) el.hidden = true
   }
 }
+// The real reason the device can't train. It is kept so a language switch shows it again
+// instead of the generic text in the page. t() also turns the backend's own messages into the
+// chosen language when the tables have them.
+let unsupportedReason = null
+function setUnsupportedDetail(key, vars) {
+  unsupportedReason = { key, vars }
+  renderUnsupportedDetail()
+}
+function renderUnsupportedDetail() {
+  const el = $('#unsupported-detail')
+  if (!el || !unsupportedReason) return
+  el.removeAttribute('data-i18n')
+  el.textContent = t(unsupportedReason.key, unsupportedReason.vars)
+}
 // One WebGPU init at a time. A Start clicked while the page is still compiling the kernels
 // waits for that init instead of creating a second device.
 let gpuInit = null
@@ -468,8 +541,7 @@ async function initWebGPU() {
   catch (e) {
     const software = /swiftshader/i.test(String(e?.message || ''))
     log(t('WebGPU unavailable: {message}', { message: e.message }))
-    const detail = $('#unsupported-detail')
-    if (detail && e?.message && !(software && isLinuxDesktop())) detail.textContent = e.message
+    if (e?.message && !(software && isLinuxDesktop())) setUnsupportedDetail(e.message)
     console.error('WebGPU unavailable:', e)
     state.adapter = 'Not supported'
     renderMetrics()
@@ -490,6 +562,7 @@ function setDataProgress(label, loaded, total) {
   $('#data-progress-label').textContent = t(dataProgressKey)
   $('#data-progress-pct').textContent = `${pct}%`
   $('#data-progress-fill').style.width = `${pct}%`
+  $('#data-progress-track')?.setAttribute('aria-valuenow', String(pct))
 }
 function showProgressPopup({ kicker = 'Working', title = '', detail = '', pct = 0 } = {}) {
   const modal = $('#progress-modal')
@@ -592,13 +665,22 @@ function showLoginError(boxId, message) {
   box.textContent = message || ''
   box.hidden = !message
 }
+// The reply texts matched here are the ones /auth/register and /auth/login send (server.py).
 function authErrorText(e, isRegister) {
   const status = Number(e?.status || 0)
   const detail = String(e?.detail || e?.message || '').toLowerCase()
   if (!status || /failed to fetch|network|load failed|reach server/.test(detail)) return t('Cannot reach server.')
-  if (status === 401 || (/invalid|password|credential/.test(detail) && !/weak|short/.test(detail))) return t('Invalid username or password.')
-  if (status === 409 || /taken|exists|already/.test(detail)) return /email/.test(detail) ? t('Email already registered.') : t('Username taken.')
-  if (status === 400 && /password/.test(detail)) return t('Password must be ≥6 chars.')
+  if (status === 429) return t('Too many attempts. Try again later.')
+  if (status === 401) return t('Invalid username or password.')
+  // At sign-up a suspended account only means the name is not free.
+  if (status === 403 && /suspended/.test(detail)) return isRegister ? t('Username taken.') : t('This account is suspended.')
+  if (status === 400 || status === 409) {
+    if (/password/.test(detail)) return t('Password must be at least 8 characters.')
+    if (/email/.test(detail)) return /registered|taken|exists|already/.test(detail) ? t('Email already registered.') : t('Enter a valid email.')
+    if (status === 409 || /taken|exists|already/.test(detail)) return t('Username taken.')
+    if (/invalid chars|3-20/.test(detail)) return t('Usernames are 3 to 20 letters, digits, _ or -.')
+    if (/prohibited/.test(detail)) return t('Choose another username.')
+  }
   if (status === 400 || status === 422) return t('Check your input.')
   return isRegister ? t('Registration failed.') : t('Login failed.')
 }
@@ -702,20 +784,6 @@ function initAuth() {
   for (const id of ['#login-server', '#reg-server']) {
     const input = $(id); if (input) input.value = server
   }
-}
-// Browser tabs pool only with other browser tabs, so a lone tab waits. The public stats
-// count them per pool row ("WEBGPU-fp32-..."), which is enough to say whether anyone is there.
-async function browserTrainersOnline(server) {
-  try {
-    const r = await fetch(`${server}/api/stats`, { cache: 'no-store' })
-    if (!r.ok) return 0
-    const rows = (await r.json())?.matchmaking?.poolBreakdown || {}
-    let n = 0
-    for (const [key, row] of Object.entries(rows)) {
-      if (key.startsWith('WEBGPU-')) n += Number(row?.clients || 0)
-    }
-    return n
-  } catch { return 0 }
 }
 // Tabs of one browser profile share a device id, so the coordinator would give them the same
 // task and both would train it on one GPU. A Web Lock lets one tab prepare or train at a time.
@@ -881,12 +949,11 @@ async function startPrepare() {
         const label = fill && size ? t('Pool {fill}/{size}', { fill, size }) : (message || t('Waiting'))
         $('#data-pool').textContent = label
         if (startBtn) startBtn.textContent = fill && size ? t('Waiting {fill}/{size}…', { fill, size }) : t('Waiting…')
+        // Another tab can join at once. After the coordinator's fallback wait (90 s by default)
+        // a desktop client training in fp32 can join too, since the tab trains the same way.
         if (fill && size && !pairNotice) {
           pairNotice = true
-          log(t('Browser tabs only train together with other browser tabs, so this waits until someone else starts one. Press Reset to stop waiting.'))
-          browserTrainersOnline(client.server).then(n => {
-            if (n && !ctrl.signal.aborted) log(t('Browser trainers online now, you included: {n}.', { n }))
-          })
+          log(t('Waiting for a partner. That can be another browser tab, or a desktop GPU after about 90 seconds. Press Reset to stop waiting.'))
         }
         if (!client.token && !waitNotice) {
           waitNotice = true
@@ -923,10 +990,10 @@ async function startPrepare() {
       const maxBind = Number(g.device?.limits?.maxStorageBufferBindingSize || 0)
       const limit = Math.min(maxBuf || Infinity, maxBind || Infinity)
       if (Number.isFinite(limit) && limit < need) {
-        const message = `This device's WebGPU buffer limit (${Math.floor(limit / 1048576)} MB) is too small for the CrowdGPT model (needs about ${Math.ceil(need / 1048576)} MB). Use a computer or the desktop app.`
-        log(message)
-        const detail = $('#unsupported-detail')
-        if (detail) detail.textContent = message
+        const reason = "This device's WebGPU buffer limit ({limit} MB) is too small for the CrowdGPT model (needs about {need} MB). Use a computer or the desktop app."
+        const vars = { limit: Math.floor(limit / 1048576), need: Math.ceil(need / 1048576) }
+        log(t(reason, vars))
+        setUnsupportedDetail(reason, vars)
         setDataState('Error')
         releaseOpenTask()
         showUnsupported()
@@ -941,8 +1008,8 @@ async function startPrepare() {
     if (ctrl.signal.aborted) return
     $('#data-dataset').textContent = t('{id} - {mb} MB - {n} windows', {
       id: ds.chunkIdx,
-      mb: (ds.slice / 1048576).toFixed(1),
-      n: ds.windows.toLocaleString('en-US'),
+      mb: fmtNum(ds.slice / 1048576, 1),
+      n: fmtNum(ds.windows),
     })
     setDataState('Weights')
     showProgressPopup({
@@ -1051,7 +1118,7 @@ async function startPrepare() {
     setDataState('Ready')
     log(t('Task {id} ready: {n} windows, WebGPU fp32.', {
       id: task.slice(0, 8),
-      n: ds.windows.toLocaleString('en-US'),
+      n: fmtNum(ds.windows),
     }))
   } catch (e) {
     client?.stopHeartbeat?.()
@@ -1064,7 +1131,7 @@ async function startPrepare() {
         const message = errorText(e)
         log(t('Task preparation failed: {message}', { message }))
         setDataState('Error')
-        if (e?.gpuError || /out of memory|device lost|WebGPU|buffer size|createBuffer/i.test(message)) showCrashModal(message)
+        showGpuCrash(message)
       }
     }
   } finally {
@@ -1079,7 +1146,7 @@ async function startPrepare() {
         client?.stopHeartbeat?.()
         log(t('Training failed: {message}', { message }))
         window.CrowdGPTBrowserTrainer?.update({ status: 'failed' })
-        showCrashModal(message)
+        showGpuCrash(message)
       })
     } else {
       client?.stopHeartbeat?.()
@@ -1115,6 +1182,7 @@ function refreshLanguageUi() {
   const meta = document.querySelector('meta[name="description"]')
   if (meta) meta.content = t('A browser training tab for CrowdGPT. No install, powered by WebGPU when the backend is connected.')
   window.CrowdGPTI18N?.apply()
+  renderUnsupportedDetail()
   setStatus(state.status)
   setAccount(signedInName, accountNote)
   if (state.status === 'idle' && !liveController) {
@@ -1258,13 +1326,7 @@ window.CrowdGPTBrowserTrainer = {
       if (state.step > 0) state.points.push({ step: state.step, loss: snapshot.loss })
       pointsChanged = true
     }
-    if (snapshot.log) {
-      log(snapshot.log)
-      if (/failed|error|device lost/i.test(snapshot.log)) {
-        const note = $('#control-note')
-        if (note) note.textContent = snapshot.log
-      }
-    }
+    if (snapshot.log) log(snapshot.log)
     if (metricsChanged) renderMetrics()
     if (predictionsChanged) renderPredictions()
     if (pointsChanged) renderChart()

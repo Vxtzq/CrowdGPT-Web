@@ -53,23 +53,53 @@ async function errorDetail(res) {
   }
 }
 
-function mulberry32(seed) {
-  let a = seed >>> 0
+// The desktop client reads a cohort's windows in the order of
+// numpy.random.RandomState([slot, epoch]).permutation(n) (transfer/dataset.py), and every
+// member of a pool must read the same windows at the same step. This is that legacy MT19937
+// stream and its shuffle, bit for bit. Slot 0, epoch 0, n 1279 starts 367, 389, 853, 1052.
+function mt19937(key) {
+  const N = 624, mt = new Uint32Array(N)
+  mt[0] = 19650218
+  for (let i = 1; i < N; i++) mt[i] = Math.imul(1812433253, mt[i - 1] ^ (mt[i - 1] >>> 30)) + i
+  let i = 1, j = 0
+  for (let k = Math.max(N, key.length); k > 0; k--) {
+    mt[i] = (mt[i] ^ Math.imul(mt[i - 1] ^ (mt[i - 1] >>> 30), 1664525)) + key[j] + j
+    if (++i >= N) { mt[0] = mt[N - 1]; i = 1 }
+    if (++j >= key.length) j = 0
+  }
+  for (let k = N - 1; k > 0; k--) {
+    mt[i] = (mt[i] ^ Math.imul(mt[i - 1] ^ (mt[i - 1] >>> 30), 1566083941)) - i
+    if (++i >= N) { mt[0] = mt[N - 1]; i = 1 }
+  }
+  mt[0] = 0x80000000
+  let pos = N
   return () => {
-    a = (a + 0x6D2B79F5) >>> 0
-    let t = a
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    if (pos >= N) {
+      for (let k = 0; k < N; k++) {
+        const y = (mt[k] & 0x80000000) | (mt[(k + 1) % N] & 0x7fffffff)
+        mt[k] = mt[(k + 397) % N] ^ (y >>> 1) ^ (y & 1 ? 0x9908b0df : 0)
+      }
+      pos = 0
+    }
+    let y = mt[pos++]
+    y ^= y >>> 11
+    y ^= (y << 7) & 0x9d2c5680
+    y ^= (y << 15) & 0xefc60000
+    y ^= y >>> 18
+    return y >>> 0
   }
 }
 
 function permutation(n, slot, epoch) {
   const out = new Uint32Array(n)
   for (let i = 0; i < n; i++) out[i] = i
-  const rnd = mulberry32((slot ^ 0x9E3779B9) + Math.imul(epoch + 1, 0x85EBCA6B))
+  const next = mt19937([slot >>> 0, epoch >>> 0])
   for (let i = n - 1; i > 0; i--) {
-    const j = Math.floor(rnd() * (i + 1))
+    // Same as numpy's random_interval, which masks with the smallest all-ones value >= i and redraws until j <= i.
+    let mask = i
+    mask |= mask >>> 1; mask |= mask >>> 2; mask |= mask >>> 4; mask |= mask >>> 8; mask |= mask >>> 16
+    let j
+    do { j = (next() & mask) >>> 0 } while (j > i)
     const t = out[i]; out[i] = out[j]; out[j] = t
   }
   return out
@@ -565,6 +595,7 @@ window.CrowdGPTBrowserClient = {
   downloadWeights,
   weightUrls,
   datasetSliceSpec,
+  cohortPermutation: permutation,
   CLIENT_VERSION,
   DEFAULT_SERVER,
 }

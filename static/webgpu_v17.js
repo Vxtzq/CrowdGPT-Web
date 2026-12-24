@@ -831,6 +831,7 @@ async function forward(kernels, weights, opts = {}) {
     const q0 = await kernels.matmulBf16B(h, modelStore.viewModel(prefix + 'q_proj.weight'), tokens, inner, dim, { transposeB: true })
     const k0 = await kernels.matmulBf16B(h, modelStore.viewModel(prefix + 'k_proj.weight'), tokens, nkv * hd, dim, { transposeB: true })
     const v0p = await kernels.matmulBf16B(h, modelStore.viewModel(prefix + 'v_proj.weight'), tokens, nkv * hd, dim, { transposeB: true })
+    h.destroy()
     let q = q0, k = k0
     if (cfg.qkNorm) {
       const qg = await normGamma(kernels, modelStore, prefix + 'q_norm.weight', hd)

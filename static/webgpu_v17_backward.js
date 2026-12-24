@@ -1152,10 +1152,10 @@ async function backward(kernels, weights, cache, opts = {}) {
     kernels.copyInto(full, lp * dim, dfilm)
     try { dfilm.destroy() } catch {}
   }
-  function filmSliceFor(full, lp, dimN, kp) {
+  async function filmSliceFor(full, lp, dimN, kp) {
     const elemOff = lp * dimN
     if ((elemOff * 4) % 256 === 0) return kernels.viewF32(full, elemOff, [dimN])
-    return kp(kernels.v17SliceF32(full, elemOff, dimN))
+    return kp(await kernels.v17SliceF32(full, elemOff, dimN))
   }
   async function rmsBackward(kp, x, dy, rows, dimN, normName, filmName, lp, pre) {
     let gammaEff = null

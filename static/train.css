@@ -55,6 +55,12 @@
 .tr-modal-detail{margin:14px 0 0;padding:10px 12px;border-inline-start:3px solid var(--yellow);border-radius:4px;background:var(--wash);font:13px/1.45 var(--mono);color:var(--ink);word-break:break-word}
 .tr-modal-actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:22px}
 .tr-modal-actions .press{display:inline-flex;align-items:center;min-height:46px;padding:0 18px;text-decoration:none}
+.tr-progress-modal{background:rgba(0,0,0,.3)}
+.tr-progress-card{width:min(460px,100%);padding:24px 28px}
+.tr-progress-card h2{font-size:clamp(21px,2.2vw,26px)}
+.tr-progress-line{display:flex;align-items:center;gap:12px;margin-top:18px}
+.tr-progress-line .tr-track{flex:1}
+.tr-progress-line span{min-width:44px;text-align:right;font:600 14px/1 var(--mono);color:var(--soft);font-variant-numeric:tabular-nums}
 
 .tr-unsupported{display:grid;place-items:center;min-height:60vh;padding:20px 0}
 #webgpu-unsupported .tr-card{max-width:760px;padding:clamp(28px,3vw,44px);text-align:center}

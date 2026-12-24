@@ -189,11 +189,12 @@ class Coordinator {
     return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
   }
 
-  async _submitChunkedDelta(bytes, meta = {}) {
+  async _submitChunkedDelta(bytes, meta = {}, opts = {}) {
     const checksum = await this._sha256Hex(bytes)
     let chunkSize = 32 * 1024 * 1024
     for (;;) {
       const chunks = Math.max(1, Math.ceil(bytes.byteLength / chunkSize))
+      opts.onProgress?.({ phase: 'init', loaded: 0, total: bytes.byteLength, chunks, index: 0 })
       const initPayload = { ...meta, totalBytes: bytes.byteLength, chunkSize, chunks, checksum }
       const initRes = await fetch(`${this.server}/fl/submit/init`, {
         method: 'POST',
@@ -249,11 +250,16 @@ class Coordinator {
           }
         }
         if (shrink) break
+        opts.onProgress?.({
+          phase: 'upload', loaded: Math.min(bytes.byteLength, end),
+          total: bytes.byteLength, chunks, index: idx + 1,
+        })
       }
       if (shrink) {
         chunkSize = Math.max(8 * 1024 * 1024, Math.floor(chunkSize / 2))
         continue
       }
+      opts.onProgress?.({ phase: 'finalize', loaded: bytes.byteLength, total: bytes.byteLength, chunks, index: chunks })
       const finalizeRes = await fetch(`${this.server}/fl/submit/finalize`, {
         method: 'POST',
         headers: { ...this.headers(), 'Content-Type': 'application/json' },
@@ -279,10 +285,11 @@ class Coordinator {
     }
   }
 
-  async submitDelta(bytes, meta = {}) {
+  async submitDelta(bytes, meta = {}, opts = {}) {
     const body = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     const directLimit = 64 * 1024 * 1024
     if (body.byteLength <= directLimit) {
+      opts.onProgress?.({ phase: 'upload', loaded: 0, total: body.byteLength, chunks: 1, index: 0 })
       const headers = {
         ...this.headers(),
         'Content-Type': 'application/octet-stream',
@@ -290,13 +297,14 @@ class Coordinator {
       }
       const r = await fetch(`${this.server}/fl/submit`, { method: 'POST', headers, body })
       if (r.ok) {
+        opts.onProgress?.({ phase: 'finalize', loaded: body.byteLength, total: body.byteLength, chunks: 1, index: 1 })
         try { return await r.json() } catch { return {} }
       }
       if (![413, 429, 500, 502, 503, 504, 524].includes(r.status)) {
         throw new CoordinatorError(`Delta upload failed (HTTP ${r.status}).`, r.status, await errorDetail(r))
       }
     }
-    return this._submitChunkedDelta(body, meta)
+    return this._submitChunkedDelta(body, meta, opts)
   }
 
   startHeartbeat(taskId, opts = {}) {

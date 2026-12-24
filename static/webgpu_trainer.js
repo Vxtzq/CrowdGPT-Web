@@ -249,7 +249,14 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     const count = Math.max(1, state.lossCount)
     const mean = state.lossSum / count
     const variance = Math.max(0, state.lossSq / count - mean * mean)
-    window.CrowdGPTBrowserTrainer?.update({ log: 'Building sparse delta…' })
+    const ui = () => window.CrowdGPTBrowserTrainer
+    ui()?.showProgress?.({
+      kicker: 'Finishing task',
+      title: 'Building sparse delta',
+      detail: 'Packing your training progress for the coordinator...',
+      pct: 0,
+    })
+    ui()?.update?.({ log: 'Building sparse delta…' })
     try {
       const file = await D.buildDeltaBundle(kernels, weights, optimizer, meta, {
         steps: state.step,
@@ -263,18 +270,62 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         lossSamples: state.lossCount,
         yield: yieldUi,
         config,
+        onProgress(p) {
+          if (!p || !p.total) return
+          const pct = Math.min(95, Math.round(100 * Number(p.loaded || 0) / Number(p.total)))
+          ui()?.updateProgress?.({
+            kicker: 'Finishing task',
+            title: 'Building sparse delta',
+            detail: `${pct}% of the model compared`,
+            pct,
+          })
+        },
       })
       const mb = (file.bytes.length / 1048576).toFixed(2)
-      window.CrowdGPTBrowserTrainer?.update({
+      ui()?.update({
         log: `Uploading sparse delta (${mb} MB, ${file.header.baseCount.toLocaleString('en-US')} entries)…`,
       })
-      const resp = await client.submitDelta(file.bytes, file.header)
+      ui()?.updateProgress?.({
+        kicker: 'Finishing task',
+        title: 'Uploading sparse delta',
+        detail: `Sending ${mb} MB to the coordinator...`,
+        pct: 0,
+      })
+      const resp = await client.submitDelta(file.bytes, file.header, {
+        onProgress(p) {
+          const phase = p?.phase || 'upload'
+          const total = Number(p?.total || 0)
+          const rawPct = total > 0 ? Math.round(100 * Number(p?.loaded || 0) / total) : 0
+          const finalizing = phase === 'finalize'
+          const initializing = phase === 'init'
+          const chunks = Math.max(1, Number(p?.chunks || 1))
+          const index = Math.min(Number(p?.index || 0), chunks)
+          ui()?.updateProgress?.({
+            kicker: 'Finishing task',
+            title: finalizing ? 'Finalizing delta upload' : 'Uploading sparse delta',
+            detail: initializing
+              ? `Preparing upload of ${mb} MB...`
+              : finalizing
+                ? 'Waiting for the coordinator to finish receiving your contribution...'
+                : `Sending ${mb} MB (${index}/${chunks})...`,
+            pct: finalizing ? 99 : initializing ? 0 : Math.min(98, rawPct),
+          })
+        },
+      })
       state.uploaded = true
       const duplicate = resp && resp.duplicate
-      window.CrowdGPTBrowserTrainer?.update({
+      ui()?.update({
         log: duplicate ? `Delta not counted again (${resp.reason || 'duplicate'}).` : 'Delta submitted to the coordinator.',
       })
+      ui()?.updateProgress?.({
+        kicker: 'Done',
+        title: 'Delta sent!',
+        detail: 'Your contribution is in. Thanks for training CrowdGPT in your browser!',
+        pct: 100,
+      })
+      setTimeout(() => ui()?.hideProgress?.(), 2200)
     } catch (e) {
+      ui()?.hideProgress?.()
       const detail = typeof e?.detail === 'string' ? e.detail : (e?.detail ? JSON.stringify(e.detail) : '')
       window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}${detail ? ` ${detail}` : ''}` })
       console.error('Delta upload failed:', e)
@@ -396,6 +447,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       generation += 1
       state.running = false
       state.paused = false
+      window.CrowdGPTBrowserTrainer?.hideProgress?.()
       client?.stopHeartbeat?.()
       if (ticker) { clearInterval(ticker); ticker = 0 }
       stepStartedAt = 0

@@ -404,6 +404,28 @@ function setDataProgress(label, loaded, total) {
   $('#data-progress-pct').textContent = `${pct}%`
   $('#data-progress-fill').style.width = `${pct}%`
 }
+function showProgressPopup({ kicker = 'Working', title = '', detail = '', pct = 0 } = {}) {
+  const modal = $('#progress-modal')
+  if (!modal) return
+  modal.hidden = false
+  updateProgressPopup({ kicker, title, detail, pct })
+}
+function updateProgressPopup({ kicker, title, detail, pct } = {}) {
+  const modal = $('#progress-modal')
+  if (!modal) return
+  if (kicker !== undefined) { const el = $('#progress-kicker'); if (el) el.textContent = kicker }
+  if (title !== undefined) { const el = $('#progress-title'); if (el) el.textContent = title }
+  if (detail !== undefined) { const el = $('#progress-detail'); if (el) el.textContent = detail }
+  if (pct !== undefined) {
+    const v = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)))
+    const pctEl = $('#progress-modal-pct'); if (pctEl) pctEl.textContent = `${v}%`
+    const fill = $('#progress-modal-fill'); if (fill) fill.style.width = `${v}%`
+  }
+}
+function hideProgressPopup() {
+  const modal = $('#progress-modal')
+  if (modal) modal.hidden = true
+}
 function resetDataCard() {
   setDataState('Idle')
   $('#data-pool').textContent = t('Not connected')
@@ -716,9 +738,25 @@ async function startPrepare() {
       n: ds.windows.toLocaleString('en-US'),
     })
     setDataState('Weights')
+    showProgressPopup({
+      kicker: t('Preparing task'),
+      title: t('Downloading model weights'),
+      detail: t('Fetching the model and Engram weights for local WebGPU training...'),
+      pct: 0,
+    })
     const w = await CrowdGPTBrowserClient.downloadWeights(md, {
       signal: ctrl.signal,
-      onProgress(p) { setDataProgress(p.label || 'Weights', p.loaded, p.total) },
+      onProgress(p) {
+        setDataProgress(p.label || 'Weights', p.loaded, p.total)
+        const pct = p.total > 0 ? Math.min(100, Math.round(100 * p.loaded / p.total)) : 0
+        const total = Number(p.total || p.loaded || 0)
+        updateProgressPopup({
+          kicker: t('Preparing task'),
+          title: t('Downloading model weights'),
+          detail: `${(p.loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`,
+          pct,
+        })
+      },
     })
     if (ctrl.signal.aborted) return
     $('#data-weights').textContent = w.totalBytes
@@ -732,15 +770,37 @@ async function startPrepare() {
       }
       setDataState('Loading')
       setDataProgress('model weights', 0, 1)
+      updateProgressPopup({
+        kicker: t('Preparing task'),
+        title: t('Loading model into WebGPU'),
+        detail: t('Packing bf16 weights into GPU buffers...'),
+        pct: 0,
+      })
       const urls = {}
       for (const f of CrowdGPTBrowserClient.weightUrls(md)) urls[f.role] = f.url
       g.weights = await CrowdGPTWebGPUModel.loadWeightsFromUrls(g.kernels, {
         urls,
         config: CrowdGPTWebGPUModel.configFromMeta(md),
         signal: ctrl.signal,
-        onProgress(p) { setDataProgress(p.label || 'weights', p.loaded, p.total) },
+        onProgress(p) {
+          setDataProgress(p.label || 'weights', p.loaded, p.total)
+          const pct = p.total > 0 ? Math.min(100, Math.round(100 * p.loaded / p.total)) : 0
+          const total = Number(p.total || p.loaded || 0)
+          updateProgressPopup({
+            kicker: t('Preparing task'),
+            title: t('Loading model into WebGPU'),
+            detail: `${(p.loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`,
+            pct,
+          })
+        },
         onRetry(label, attempt, e) {
           setDataProgress(label || 'weights', 0, 1)
+          updateProgressPopup({
+            kicker: t('Preparing task'),
+            title: t('Loading model into WebGPU'),
+            detail: t('Retrying {label} (attempt {n})...', { label: label || t('weights'), n: attempt + 1 }),
+            pct: 0,
+          })
           log(t('Retrying {label} (attempt {n}): {message}', {
             label: label || t('weights'),
             n: attempt + 1,
@@ -748,6 +808,7 @@ async function startPrepare() {
           }))
         },
       })
+      hideProgressPopup()
       $('#data-weights').textContent = t('Loaded on GPU (bf16)')
       window.CrowdGPTBrowserTrainer?.update({
         vram: Number(g.vramUsedGb || 0),
@@ -770,6 +831,7 @@ async function startPrepare() {
     }))
   } catch (e) {
     client?.stopHeartbeat?.()
+    hideProgressPopup()
     if (e.name === 'AbortError') {
       log(t('Task preparation stopped.'))
       resetDataCard()
@@ -780,6 +842,7 @@ async function startPrepare() {
       if (/out of memory|device lost|WebGPU|buffer size|createBuffer/i.test(message)) showCrashModal(message)
     }
   } finally {
+    hideProgressPopup()
     if (liveController === ctrl) liveController = null
     if (readyTrainer) {
       Promise.resolve(readyTrainer.start()).catch(e => {
@@ -925,6 +988,9 @@ window.CrowdGPTBrowserTrainer = {
     log(t('{name} backend connected.', { name: next.name || t('Browser') }))
     renderMetrics()
   },
+  showProgress(snapshot = {}) { showProgressPopup(snapshot) },
+  updateProgress(snapshot = {}) { updateProgressPopup(snapshot) },
+  hideProgress() { hideProgressPopup() },
   update(snapshot = {}) {
     const fields = ['status', 'step', 'totalSteps', 'elapsed', 'tps', 'loss', 'vram', 'vramTotal', 'tokens', 'precision', 'predictions', 'prompt', 'adapter', 'backendName']
     let metricsChanged = false

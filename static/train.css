@@ -198,3 +198,27 @@
 .tr-caret{animation:none}
 .tr-track i,.tr-cand-bar i{transition:none}
 }
+
+/* Same colours, type and buttons as the desktop app (client.html). Only the look changes, the layout stays. */
+@font-face{font-family:"IBM Plex Sans";src:url(fonts/ibm-plex-sans.woff2) format("woff2");font-weight:100 700;font-display:swap}
+.train-page{--paper:light-dark(#fff,#1a1a1e);--card:light-dark(#fff,#242428);--wash:light-dark(#f0f0ee,#2e2e33);--rule:light-dark(#e7e7e3,#3a3a40);--rule-strong:light-dark(#d0d0cb,#505058);--ink:light-dark(#141414,#e8e8ec);--soft:light-dark(#46464b,#b8b8be);--muted:light-dark(#76767c,#888890);--both:light-dark(#16a34a,#22c55e);--both-text:light-dark(#15803d,#4ade80);--on-both:#fff;--warn:light-dark(#b45309,#fbbf24);--grid:light-dark(rgba(17,17,19,.07),rgba(255,255,255,.06));--track:light-dark(#efefec,#2c2e33);--text:"IBM Plex Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-feature-settings:"tnum"}
+:root:lang(zh) .train-page{--text:"IBM Plex Sans",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Noto Sans SC",system-ui,sans-serif}
+:root:lang(ja) .train-page{--text:"IBM Plex Sans",-apple-system,BlinkMacSystemFont,"Segoe UI","Hiragino Sans","Yu Gothic UI","Noto Sans CJK JP","Noto Sans JP",system-ui,sans-serif}
+.train-page .card,.train-page .tr-backend-note{background:var(--card)}
+.train-page .tr-kicker{color:var(--muted)}
+.train-page .tr-link{color:var(--both-text)}
+.train-page .tr-link:hover,.train-page .plain-button:hover{background:none;color:var(--both-text)}
+.train-page .press,.train-page .press:hover,.train-page .press[aria-current]{background:var(--ink);color:var(--paper);font-weight:500;box-shadow:none;transform:none}
+.train-page .press:not(.gh,.dc,.line),.train-page .press:not(.gh,.dc,.line):hover,.train-page .press:not(.gh,.dc,.line):active,.train-page .tr-controls .press:not(.line):disabled{box-shadow:none;transform:none}
+.train-page .press:not(.line):hover:not(:disabled){opacity:.85}
+.train-page .press.line{background:none;color:var(--ink);box-shadow:inset 0 0 0 1px var(--rule-strong)}
+.train-page .press.line:hover{background:var(--wash);color:var(--ink);box-shadow:inset 0 0 0 1px var(--rule-strong)}
+.train-page .tr-track,.train-page .tr-cand-bar{background:var(--track)}
+.train-page .tr-metrics dd{font-family:var(--text);font-weight:600}
+.train-page .tr-chart{background:var(--card)}
+.train-page .tr-chart .tr-grid-line{stroke:var(--grid)}
+.train-page .tr-chart .tr-loss-dot{stroke:var(--card)}
+.train-page .logo .y{fill:light-dark(#ffd600,#f2cc0c)}.train-page .logo .g{fill:light-dark(#008600,#2e9e4a)}
+.train-page .tr-modal-detail,.train-page .tr-setup-oh{border-inline-start-color:var(--warn)}
+.train-page .tr-status[data-state=paused]{background:var(--warn);border-color:var(--warn);color:light-dark(#fff,#141414)}
+.train-page .tr-status[data-state=done]{background:light-dark(rgba(22,163,74,.08),rgba(34,197,94,.08));border-color:light-dark(rgba(22,163,74,.35),rgba(34,197,94,.28));color:var(--both-text)}

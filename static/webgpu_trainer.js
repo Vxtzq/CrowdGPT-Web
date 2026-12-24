@@ -203,10 +203,13 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     stepStartedAt = 0
     state.tokensProcessed += tokens
     const loss = lossTotal / passes
-    state.lossSum += loss
-    state.lossSq += loss * loss
-    state.lossCount += 1
-    state.lastLoss = loss
+    // Like the desktop, a step whose loss is NaN or Inf stays out of what the delta reports.
+    if (Number.isFinite(loss)) {
+      state.lossSum += loss
+      state.lossSq += loss * loss
+      state.lossCount += 1
+      state.lastLoss = loss
+    }
     const point = { step: state.step, loss }
     const tps = tokens / dt
     if (client) {
@@ -243,9 +246,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   async function uploadDelta() {
     if (state.uploaded || !optimizer || !client || !window.CrowdGPTWebGPUDelta) return
     const D = window.CrowdGPTWebGPUDelta
-    const count = Math.max(1, state.lossCount)
-    const mean = state.lossSum / count
-    const variance = Math.max(0, state.lossSq / count - mean * mean)
+    const count = state.lossCount
+    const mean = count ? state.lossSum / count : NaN
+    const variance = count ? Math.max(0, state.lossSq / count - mean * mean) : 0
     const ui = () => window.CrowdGPTBrowserTrainer
     ui()?.showProgress?.({
       kicker: 'Finishing task',

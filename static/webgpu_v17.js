@@ -1045,29 +1045,9 @@ async function forward(kernels, weights, opts = {}) {
     }
     return sum / rows
   }
-  let loss = await ceMean(xe, tokens, targets, cfg.zLossWeight || 0, true)
-  if ((cfg.mtpWeight || 0) > 0 && seq > 1) {
-    const rows = seq - 1
-    const hMtp = kernels.viewF32(xe, 0, [rows, dim])
-    const nextIds = kernels.u32Tensor(ids.subarray(1))
-    const nextEmb = await kernels.embeddingBf16(nextIds, wte, rows, dim)
-    nextIds.destroy()
-    const nhg = await normGamma(kernels, modelStore, 'mtp_head.norm_h.weight', dim)
-    const neg = await normGamma(kernels, modelStore, 'mtp_head.norm_e.weight', dim)
-    const nhOut = await kernels.v17RmsNorm(hMtp, nhg, rows, dim, eps)
-    const neOut = await kernels.v17RmsNorm(nextEmb, neg, rows, dim, eps)
-    nextEmb.destroy()
-    const fused = await kernels.v17Concat(nhOut, neOut, rows, dim)
-    nhOut.destroy(); neOut.destroy()
-    const proj = await kernels.matmulBf16B(fused, modelStore.viewModel('mtp_head.proj.weight'), rows, dim, 2 * dim, { transposeB: true })
-    fused.destroy()
-    const plus = await kernels.add(hMtp, proj); proj.destroy()
-    const og = await normGamma(kernels, modelStore, 'mtp_head.out_norm.weight', dim)
-    const mtpHidden = await kernels.v17RmsNorm(plus, og, rows, dim, eps); plus.destroy()
-    const mtpLoss = await ceMean(mtpHidden, rows, targets.subarray(1), 0)
-    mtpHidden.destroy()
-    loss += (cfg.mtpWeight || 0) * mtpLoss
-  }
+  // The desktop reports the plain next-token CE, so that is the loss shown here and sent with the
+  // delta. The z-loss and the MTP head only shape the gradients, and backward works those out itself.
+  const loss = await ceMean(xe, tokens, targets, 0, true)
   const result = { loss, lossValues: Array.from({ length: tokens }, () => loss / tokens), predictions: predictions || [] }
   if (cache) {
     cache.cos = cos; cache.sin = sin

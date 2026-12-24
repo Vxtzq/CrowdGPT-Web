@@ -1390,7 +1390,8 @@ async function backward(kernels, weights, cache, opts = {}) {
     const betaRaw = kp(await kernels.v17Bias(braw, bbT, tokens, nh))
     const qn = kp(await kernels.v17L2Norm(qraw, tokens * nh, hd, 1e-6))
     const kn = kp(await kernels.v17L2Norm(kraw, tokens * nh, hd, 1e-6))
-    const o = kp(await kernels.v17DeltaNet(qn, kn, vraw, alphaRaw, betaRaw, batch, seq, nh, hd))
+    // Same 128-token slices as the forward, so no dispatch walks all 4096 tokens in one go.
+    const o = kp(await kernels.v17DeltaNetChunked(qn, kn, vraw, alphaRaw, betaRaw, batch, seq, nh, hd, 128, false))
     const oNormW = await V17.normGamma(kernels, modelStore, prefix + 'deltanet.o_norm.weight', hd)
     const onorm = kp(await kernels.v17RmsNorm(o, oNormW, tokens * nh, hd, eps))
     const gout = kp(await kernels.silu(graw))

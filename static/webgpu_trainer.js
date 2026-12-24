@@ -90,14 +90,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           : 'Reset done; optimizer buffers were already free.')
     window.CrowdGPTBrowserTrainer?.update({ vram: used, log: message })
   }
-  let lastYieldAt = 0
-  const yieldUi = async () => {
-    if (document.visibilityState !== 'visible') return
-    const now = performance.now()
-    if (lastYieldAt && now - lastYieldAt < 12) return
-    lastYieldAt = now
-    await new Promise(resolve => setTimeout(resolve, 0))
-    lastYieldAt = performance.now()
+  const yieldUi = () => {
+    if (document.visibilityState !== 'visible') return Promise.resolve()
+    return new Promise(resolve => setTimeout(resolve, 0))
   }
 
   const snapshot = (extra = {}) => ({
@@ -108,6 +103,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     tps: extra.tps ?? 0,
     loss: extra.loss ?? null,
     vram: extra.vram ?? Number(gpu.vramUsedGb || 0),
+    vramPeak: Number(gpu.vramPeakGb || 0),
     vramTotal: gpu.vramTotal || 12,
     temp: null,
     precision: 'fp32',
@@ -163,14 +159,14 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       const targets = concatBatch(passTargets, currentBatch, currentSeq)
       f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
         config, batch: currentBatch, seq: currentSeq, inputIds, targets,
-        returnCache: true, yield: yieldUi, sync: false,
+        returnCache: true, yield: yieldUi,
         capturePredictions: r === passes - 1, chunkBytes,
         cacheLogits, logitsBudgetBytes,
       })
       if (r === 0) phaseLog('Forward pass done; starting backward.')
       if (desktop && !acc) acc = { grads: {}, wteRows: new Map(), engramRows: new Map() }
       const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
-        config, yield: yieldUi, sync: false, chunkBytes,
+        config, yield: yieldUi, chunkBytes,
         ...(desktop ? { grads: acc.grads, wteRows: acc.wteRows, engramRows: acc.engramRows } : {}),
       })
       lossTotal += f.loss
@@ -233,6 +229,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       predictions,
       prompt,
       vram: Number(gpu.vramUsedGb || 0),
+      vramPeak: Number(gpu.vramPeakGb || 0),
       vramTotal: gpu.vramTotal || 12,
       precision: 'fp32',
       adapter: gpu.name,
@@ -394,6 +391,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         prompt: '',
         points: [],
         vram: Number(gpu.vramUsedGb || 0),
+      vramPeak: Number(gpu.vramPeakGb || 0),
         vramTotal: gpu.vramTotal || 12,
         precision: 'fp32',
         adapter: gpu.name,
@@ -416,6 +414,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           totalSteps: state.totalSteps,
           elapsed: live,
           vram: Number(gpu.vramUsedGb || 0),
+      vramPeak: Number(gpu.vramPeakGb || 0),
         })
       }, 500)
       await loop()
@@ -487,6 +486,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           prompt: '',
           points: [],
           vram: Number(gpu.vramUsedGb || 0),
+      vramPeak: Number(gpu.vramPeakGb || 0),
         })
       await disposal
     },

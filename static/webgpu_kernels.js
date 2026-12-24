@@ -1138,7 +1138,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   dst[at] = dst[at] + values[i];
 }`,
   adamw_bf16: `
-struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32 };
+struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, gscale: f32, pad0: u32, pad1: u32, pad2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> weights: array<u32>;
 @group(0) @binding(2) var<storage, read> grad: array<u32>;
@@ -1164,7 +1164,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
   var vWord = v[wordIdx];
   var word = weights[wordIdx];
   if (i0 < p.n) {
-    let g = bf16_low(gWord);
+    let g = bf16_low(gWord) * p.gscale;
     let mm = p.beta1 * bf16_low(mWord) + (1.0 - p.beta1) * g;
     let vv = p.beta2 * bf16_low(vWord) + (1.0 - p.beta2) * g * g;
     mWord = (mWord & 0xFFFF0000u) | pack_bf16(mm);
@@ -1173,7 +1173,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
     word = (word & 0xFFFF0000u) | pack_bf16(w);
   }
   if (i1 < p.n) {
-    let g = bf16_high(gWord);
+    let g = bf16_high(gWord) * p.gscale;
     let mm = p.beta1 * bf16_high(mWord) + (1.0 - p.beta1) * g;
     let vv = p.beta2 * bf16_high(vWord) + (1.0 - p.beta2) * g * g;
     mWord = (mWord & 0x0000FFFFu) | (pack_bf16(mm) << 16u);
@@ -1184,6 +1184,62 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
   m[wordIdx] = mWord;
   v[wordIdx] = vWord;
   weights[wordIdx] = word;
+}`,
+  sumsq_bf16: `
+struct Params { n: u32, outIndex: u32, pad0: u32, pad1: u32 };
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+var<workgroup> part: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+  let nWords = (p.n + 1u) / 2u;
+  let stride = nw.x * 256u;
+  var acc = 0.0;
+  var i = wid.x * 256u + lid.x;
+  loop {
+    if (i >= nWords) { break; }
+    let w = src[i];
+    let a = bitcast<f32>(w << 16u);
+    acc = acc + a * a;
+    if (i * 2u + 1u < p.n) {
+      let b = bitcast<f32>(w & 0xFFFF0000u);
+      acc = acc + b * b;
+    }
+    i = i + stride;
+  }
+  part[lid.x] = acc;
+  workgroupBarrier();
+  var s = 128u;
+  loop {
+    if (s == 0u) { break; }
+    if (lid.x < s) { part[lid.x] = part[lid.x] + part[lid.x + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  if (lid.x == 0u) { out[p.outIndex + wid.x] = part[0]; }
+}`,
+  add_f32_into_bf16: `
+struct Params { n: u32, pad: u32 };
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read_write> acc: array<u32>;
+@group(0) @binding(2) var<storage, read> src: array<f32>;
+fn pack_bf16(x: f32) -> u32 {
+  let b = bitcast<u32>(x);
+  if ((b & 0x7F800000u) == 0x7F800000u) { return (b >> 16u) & 0xFFFFu; }
+  let rounding = 0x7FFFu + ((b >> 16u) & 1u);
+  return ((b + rounding) >> 16u) & 0xFFFFu;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x;
+  let i0 = i * 2u;
+  if (i0 >= p.n) { return; }
+  let w = acc[i];
+  var lo = bitcast<f32>(w << 16u) + src[i0];
+  var hi = bitcast<f32>(w & 0xFFFF0000u);
+  if (i0 + 1u < p.n) { hi = hi + src[i0 + 1u]; }
+  acc[i] = pack_bf16(lo) | (pack_bf16(hi) << 16u);
 }`,
   pack_f32_to_bf16: `
 struct Params { n: u32, pad: u32 };
@@ -1320,7 +1376,7 @@ const LINEAR_KERNELS = {
   unpack_bf16: 'i', embed_bf16: 'i', embed_add_bf16: 'i', rope: 'i',
   silu_backward: 'i', norm_param_grad: 'd',
   rope_backward: 'i', scatter_rows_add_f32: 'i',
-  scatter_rows_add_bf16: 'pair', adamw_bf16_sparse: 'pair',
+  scatter_rows_add_bf16: 'pair', adamw_bf16_sparse: 'pair', add_f32_into_bf16: 'i',
 }
 const ROW_KERNELS = new Set([
   'layernorm', 'softmax', 'cross_entropy',
@@ -1815,8 +1871,23 @@ class Kernels {
       [16, 'f32', eps], [20, 'f32', wd],
       [24, 'f32', 1 - Math.pow(beta1, step)],
       [28, 'f32', 1 - Math.pow(beta2, step)],
-    ], 32)
+      [32, 'f32', opts.gradScale ?? 1],
+    ], 48)
     await this._run('adamw_bf16', [p, weight, grad, first, second], this._linearGroups(Math.ceil(weight.length / 2)))
+    p.destroy()
+  }
+
+  // Sum of squares of a packed bf16 tensor, written as `groups` partial sums at out[outIndex..].
+  async sumSquaresBf16(src, n, out, outIndex, groups = 64) {
+    const p = this._uniform([[0, 'u32', n], [4, 'u32', outIndex]], 16)
+    await this._run('sumsq_bf16', [p, src, out], [groups, 1, 1])
+    p.destroy()
+  }
+
+  // acc (packed bf16) += src (f32), element by element, without an f32 copy of acc.
+  async addF32IntoBf16(acc, src) {
+    const p = this._uniform([[0, 'u32', src.length]], 8)
+    await this._run('add_f32_into_bf16', [p, acc, src], this._linearGroups(Math.ceil(src.length / 2)))
     p.destroy()
   }
 

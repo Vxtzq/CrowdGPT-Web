@@ -1072,9 +1072,11 @@ async function backward(kernels, weights, cache, opts = {}) {
   const scaleAttn = 1 / Math.sqrt(hd)
   const bf16Grads = opts.bf16Grads !== false
 
-  const grads = {}
-  const wteRows = new Map()
-  const engramRows = new Map()
+  // A caller accumulating several rows or micro-steps passes its own maps, and every
+  // gradient of this pass is added into them (the desktop client's loss.backward()).
+  const grads = opts.grads || {}
+  const wteRows = opts.wteRows || new Map()
+  const engramRows = opts.engramRows || new Map()
   const temps = new Set()
   const filmGrads = new Map()
   const alphaGrads = new Map()
@@ -1119,21 +1121,15 @@ async function backward(kernels, weights, cache, opts = {}) {
       grads[name] = tensor
       return tensor
     }
-    const packed = await kernels.packF32ToBf16(tensor)
     if (!grads[name]) {
+      const packed = await kernels.packF32ToBf16(tensor)
       destroyUntracked(tensor)
       grads[name] = packed
       return packed
     }
-    const oldF32 = await kernels.unpackBf16(grads[name], tensor.length)
-    const sum = await kernels.add(tensor, oldF32)
-    oldF32.destroy()
+    await kernels.addF32IntoBf16(grads[name], tensor)
     destroyUntracked(tensor)
-    try { grads[name].destroy() } catch {}
-    const repacked = await kernels.packF32ToBf16(sum)
-    sum.destroy()
-    grads[name] = repacked
-    return repacked
+    return grads[name]
   }
   async function addAlphaGrad(name, value) {
     alphaGrads.set(name, (alphaGrads.get(name) || 0) + value)

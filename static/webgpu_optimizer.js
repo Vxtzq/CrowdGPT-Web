@@ -7,15 +7,67 @@ async function createOptimizer(kernels, weights, opts = {}) {
   const engramState = new Map()
   const baseEngramRows = new Map()
   let stepCount = 0
-
+  // Weight decay groups of the desktop client (training/adamw.py): no decay on 1-D tensors,
+  // embeddings, loop FiLM and loop embeddings, or the DeltaNet alpha/beta projections.
+  const decays = (name) => {
+    const shape = modelStore.layout?.byName?.get(name)?.shape || [0, 0]
+    return !(shape.length < 2 || /(^|\.)(wte|embed_tokens|lm_head)\.weight$/.test(name) ||
+      name.includes('loop_film') || name.includes('loop_emb') ||
+      name.includes('alpha_proj') || name.includes('beta_proj'))
+  }
+  const dropGrads = (grads) => { for (const grad of Object.values(grads)) { try { grad.destroy() } catch {} } }
+  async function denseNorm(grads) {
+    const entries = Object.values(grads)
+    const groups = 64
+    const out = kernels.empty([Math.max(1, entries.length * groups)])
+    for (let k = 0; k < entries.length; k++) {
+      await kernels.sumSquaresBf16(entries[k], entries[k].length, out, k * groups, groups)
+    }
+    const parts = await out.read()
+    out.destroy()
+    let sq = 0
+    for (const v of parts) sq += v
+    return Math.sqrt(sq)
+  }
+  // stepOpts.desktop follows the desktop client's optimizer step (training/guard.py): the
+  // summed gradients are scaled by gradScale (1 / rows in the accumulation window), the dense
+  // ones are clipped to clipNorm, a non-finite step is skipped, and Engram uses its own Adam
+  // (betas 0.9/0.999, no weight decay, training/engram_adam.py).
   async function step(grads, wteRows, engramRows, stepOpts = {}) {
     const cfg = stepOpts.config || window.CrowdGPTWebGPUModel?.CONFIG
     if (!cfg) throw new Error('CrowdGPT model config missing')
     const dim = cfg.dim
     const engDim = Number(cfg.engramDim || cfg.dim)
+    const desktop = Boolean(stepOpts.desktop)
+    const rowScale = desktop ? Number(stepOpts.gradScale ?? 1) : 1
+    let gradScale = rowScale
+    let norm = null
+    if (desktop) {
+      const wteName0 = grads['wte.weight'] ? 'wte.weight' : (grads['embed_tokens.weight'] ? 'embed_tokens.weight' : null)
+      if (wteRows && wteRows.size && wteName0) {
+        const ids = [], values = new Float32Array(wteRows.size * dim)
+        let i = 0
+        for (const [row, arr] of wteRows) { ids.push(row); values.set(arr, i * dim); i += 1 }
+        const idTensor = kernels.u32Tensor(new Uint32Array(ids))
+        const valueTensor = kernels.tensor(values, [ids.length, dim])
+        await kernels.scatterRowsAddBf16(idTensor, valueTensor, grads[wteName0], ids.length, dim)
+        idTensor.destroy()
+        valueTensor.destroy()
+        wteRows = null
+      }
+      norm = (await denseNorm(grads)) * rowScale
+      let engramFinite = true
+      if (engramRows) for (const arr of engramRows.values()) { if (!arr.every(Number.isFinite)) { engramFinite = false; break } }
+      if (!Number.isFinite(norm) || !engramFinite) {
+        dropGrads(grads)
+        return { step: stepCount, skipped: true, norm }
+      }
+      const clip = Number(stepOpts.clipNorm || 0)
+      if (clip > 0) gradScale *= Math.min(1, clip / (norm + 1e-6))
+    }
     stepCount += 1
     const hyper = {
-      lr: stepOpts.lr ?? opts.lr ?? 1e-4,
+      lr: (stepOpts.lr ?? opts.lr ?? 1e-4) * Number(stepOpts.lrScale ?? 1),
       beta1: stepOpts.beta1 ?? opts.beta1 ?? 0.9,
       beta2: stepOpts.beta2 ?? opts.beta2 ?? 0.95,
       eps: stepOpts.eps ?? opts.eps ?? 1e-8,
@@ -49,7 +101,9 @@ async function createOptimizer(kernels, weights, opts = {}) {
         st = { m: kernels.emptyBf16(grad.shape), v: kernels.emptyBf16(grad.shape) }
         denseState.set(name, st)
       }
-      await kernels.adamwBf16(weight, grad, st.m, st.v, hyper)
+      await kernels.adamwBf16(weight, grad, st.m, st.v, desktop
+        ? { ...hyper, weightDecay: decays(name) ? 0.01 : 0, gradScale }
+        : hyper)
       gradIndex += 1
       if (stepOpts.yield && (gradIndex & 15) === 0) await stepOpts.yield()
     }
@@ -64,6 +118,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
         gradsArr.set(arr, i * engDim)
         i += 1
       }
+      if (rowScale !== 1) for (let k = 0; k < gradsArr.length; k++) gradsArr[k] *= rowScale
       const freshRows = rowIds.filter(id => !baseEngramRows.has(id))
       if (freshRows.length && window.CrowdGPTWebGPUDelta) {
         const base = await window.CrowdGPTWebGPUDelta.readBf16Rows(kernels.device, table.buffer, freshRows, engDim)
@@ -82,7 +137,8 @@ async function createOptimizer(kernels, weights, opts = {}) {
       const gradTensor = kernels.tensor(gradsArr, [rowIds.length, engDim])
       const mTensor = kernels.tensor(mArr, [rowIds.length, engDim])
       const vTensor = kernels.tensor(vArr, [rowIds.length, engDim])
-      await kernels.adamwBf16Sparse(table, idTensor, gradTensor, mTensor, vTensor, rowIds.length, engDim, hyper)
+      await kernels.adamwBf16Sparse(table, idTensor, gradTensor, mTensor, vTensor, rowIds.length, engDim,
+        desktop ? { ...hyper, beta2: 0.999, weightDecay: 0 } : hyper)
       const newM = await mTensor.read()
       const newV = await vTensor.read()
       for (let r = 0; r < rowIds.length; r++) {
@@ -101,7 +157,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
       for (const grad of Object.values(grads)) grad.destroy()
     }
     window.CrowdGPTWebGPUForward.clearNormCache(modelStore)
-    return { step: stepCount }
+    return { step: stepCount, norm }
   }
 
   function destroy() {

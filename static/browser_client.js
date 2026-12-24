@@ -125,6 +125,9 @@ class Coordinator {
       'X-Client-Engram-Codec': 'q4',
       'X-Client-Target-Lr': '1',
       'X-Client-Target-Warmup': '1',
+      // Crowd-v1.7 trains with the desktop client's rows, accumulation, warmup and clipping,
+      // so the server may pair this tab with an fp32 desktop pool after its fallback wait.
+      'X-Client-Train-Recipe': 'desktop',
       'X-Client-Compiled': '0',
       'X-Client-Model-Versions': 'v1.6,v1.7',
       'X-Client-DeltaNet-Kernel': 'torch',

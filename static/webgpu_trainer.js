@@ -17,6 +17,15 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   const batchSize = Math.max(1, Math.min(maxBatch, Number(cc.targetBatchSize || dataset?.bs || maxBatch)))
   const totalSteps = Math.max(1, Number(opts.steps || cc.targetLocalSteps || DEFAULT_STEPS))
   const lr = Number(opts.lr || cc.targetLr || DEFAULT_LR)
+  // Crowd-v1.7 trains the way the desktop client does, so its delta can be compared with a
+  // desktop member's: targetBatchSize rows per micro-step (one row per pass, gradients summed),
+  // targetAccumSteps micro-steps per optimizer step, linear warmup over targetWarmupSteps, and
+  // the dense gradients clipped to 1.0 before the step (training/guard.py).
+  const desktop = Boolean(config.v17 || window.CrowdGPTWebGPUModel.isV17Config(config))
+  const rowsPerStep = desktop ? Math.max(1, Number(cc.targetBatchSize || dataset?.spec?.bs || dataset?.bs || 1)) : batchSize
+  const accumSteps = desktop ? Math.max(1, Number(cc.targetAccumSteps || 1)) : 1
+  const warmupSteps = desktop ? Math.max(0, Number(cc.targetWarmupSteps || 0)) : 0
+  const NONFINITE_LIMIT = 3
   const seqLen = Math.max(1, Number(dataset?.tps ? dataset.tps - 1 : (dataset?.spec?.tps ? dataset.spec.tps - 1 : 64)))
   const maxBuf = Number(gpu.device?.limits?.maxBufferSize || 0)
   const maxBind = Number(gpu.device?.limits?.maxStorageBufferBindingSize || 0)
@@ -45,6 +54,15 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     lastLoss: null,
     tokensProcessed: 0,
     uploaded: false,
+    applied: 0,
+    skipped: 0,
+    windowMicro: 0,
+  }
+  let acc = null
+  const dropAcc = () => {
+    if (acc) for (const g of Object.values(acc.grads)) { try { g.destroy() } catch {} }
+    acc = null
+    state.windowMicro = 0
   }
   let optimizer = null
   let tokenizer = null
@@ -104,15 +122,14 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   async function stepOnce() {
     if (!dataset || typeof dataset.getBatch !== 'function') throw new Error('No dataset loaded for training.')
     const myGeneration = generation
-    const batch = dataset.getBatch(state.step, batchSize)
+    const batch = dataset.getBatch(state.step, rowsPerStep)
     const rows = batch?.input || []
     if (!rows.length) throw new Error('Dataset returned an empty batch.')
-    const currentBatch = rows.length
+    const passes = desktop ? rows.length : 1
+    const currentBatch = desktop ? 1 : rows.length
     const currentSeq = Number(rows[0].length || seqLen)
-    const tokens = currentBatch * currentSeq
-    const inputIds = concatBatch(rows, currentBatch, currentSeq)
-    const targets = concatBatch(batch.target || [], currentBatch, currentSeq)
-    const promptIds = inputIds.subarray(tokens - currentSeq, tokens).slice(-16)
+    const tokens = rows.length * currentSeq
+    const promptIds = concatBatch(rows.slice(-1), 1, currentSeq).slice(-16)
     const prompt = tokenizer ? tokenizer.decodeIds(promptIds).slice(-120) : ''
     const opt = await ensureOptimizer()
     const t0 = performance.now()
@@ -132,24 +149,58 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     const chunkBytes = getChunkBytes()
     const logitsBudgetBytes = Math.max(0, (vramBudgetGb - 6.4) * 1073741824)
     const cacheLogits = opts.logitsCache != null ? Boolean(opts.logitsCache) : vramBudgetGb > 6
-    const f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
-      config, batch: currentBatch, seq: currentSeq, inputIds, targets,
-      returnCache: true, yield: yieldUi, capturePredictions: true, chunkBytes,
-      cacheLogits, logitsBudgetBytes,
-    })
-    phaseLog('Forward pass done; starting backward.')
-    const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
-      config, yield: yieldUi, chunkBytes,
-    })
-    phaseLog('Backward pass done; updating weights.')
-    await opt.step(b.grads, b.wteRows, b.engramRows, { config, lr, yield: yieldUi })
-    if (myGeneration !== generation) return { cancelled: true }
+    let f = null
+    let lossTotal = 0
+    for (let r = 0; r < passes; r++) {
+      const passRows = desktop ? [rows[r]] : rows
+      const passTargets = desktop ? [batch.target[r]] : (batch.target || [])
+      const inputIds = concatBatch(passRows, currentBatch, currentSeq)
+      const targets = concatBatch(passTargets, currentBatch, currentSeq)
+      f = await window.CrowdGPTWebGPUForward.forward(kernels, weights, {
+        config, batch: currentBatch, seq: currentSeq, inputIds, targets,
+        returnCache: true, yield: yieldUi, capturePredictions: r === passes - 1, chunkBytes,
+        cacheLogits, logitsBudgetBytes,
+      })
+      if (r === 0) phaseLog('Forward pass done; starting backward.')
+      if (desktop && !acc) acc = { grads: {}, wteRows: new Map(), engramRows: new Map() }
+      const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
+        config, yield: yieldUi, chunkBytes,
+        ...(desktop ? { grads: acc.grads, wteRows: acc.wteRows, engramRows: acc.engramRows } : {}),
+      })
+      lossTotal += f.loss
+      if (!desktop) {
+        phaseLog('Backward pass done; updating weights.')
+        await opt.step(b.grads, b.wteRows, b.engramRows, { config, lr, yield: yieldUi })
+      }
+      if (myGeneration !== generation) return { cancelled: true }
+    }
+    if (desktop) {
+      state.windowMicro += 1
+      if (state.windowMicro >= accumSteps || state.step + 1 >= state.totalSteps) {
+        phaseLog('Backward pass done; updating weights.')
+        const lrScale = warmupSteps > 0 ? Math.min(1, (state.applied + 1) / warmupSteps) : 1
+        const res = await opt.step(acc.grads, acc.wteRows, acc.engramRows, {
+          config, lr, yield: yieldUi, desktop: true, clipNorm: 1, lrScale,
+          gradScale: 1 / (rows.length * state.windowMicro),
+        })
+        acc = null
+        state.windowMicro = 0
+        if (myGeneration !== generation) return { cancelled: true }
+        if (res.skipped) {
+          state.skipped += 1
+          window.CrowdGPTBrowserTrainer?.update({ log: `Non-finite gradients at step ${state.step + 1}: optimizer step skipped (${state.skipped}/${NONFINITE_LIMIT}).` })
+          if (state.skipped >= NONFINITE_LIMIT) throw new Error('Too many non-finite gradient steps.')
+        } else {
+          state.applied += 1
+        }
+      }
+    }
     const dt = Math.max(1e-3, (performance.now() - t0) / 1000)
     state.step += 1
     state.elapsed += dt
     stepStartedAt = 0
     state.tokensProcessed += tokens
-    const loss = f.loss
+    const loss = lossTotal / passes
     state.lossSum += loss
     state.lossSq += loss * loss
     state.lossCount += 1
@@ -196,8 +247,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     try {
       const file = await D.buildDeltaBundle(kernels, weights, optimizer, meta, {
         steps: state.step,
+        optimizerSteps: desktop ? state.applied : state.step,
+        accum: accumSteps,
         tokens: state.tokensProcessed,
-        batchSize,
+        batchSize: rowsPerStep,
         loss: mean,
         lastLoss: state.lastLoss,
         lossStd: Math.sqrt(variance),
@@ -349,6 +402,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       state.lastLoss = null
       state.tokensProcessed = 0
       state.uploaded = false
+      state.applied = 0
+      state.skipped = 0
+      dropAcc()
       let disposal = Promise.resolve()
       if (optimizer) {
         const opt = optimizer

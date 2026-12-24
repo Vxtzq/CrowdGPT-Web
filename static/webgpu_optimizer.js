@@ -4,9 +4,41 @@ async function createOptimizer(kernels, weights, opts = {}) {
   const modelStore = weights.model || weights
   const engramStore = weights.engram || null
   const denseState = new Map()
+  const densePools = []
+  let denseLayout = null
+  const MOMENT_ALIGN = 256
   const engramState = new Map()
   const baseEngramRows = new Map()
   let stepCount = 0
+  function ensureDensePools(grads) {
+    if (denseLayout) return
+    const limits = kernels.device?.limits || {}
+    const lims = [limits.maxStorageBufferBindingSize, limits.maxBufferSize].map(Number).filter(v => v > 0)
+    const cap = lims.length ? Math.max(MOMENT_ALIGN, Math.floor(Math.min(...lims) * 0.98 / MOMENT_ALIGN) * MOMENT_ALIGN) : Infinity
+    const segs = []
+    const offsets = new Map()
+    let seg = null, off = 0
+    for (const [name, grad] of Object.entries(grads)) {
+      const bytes = Math.max(4, Math.ceil(grad.length / 2) * 4)
+      off = Math.ceil(off / MOMENT_ALIGN) * MOMENT_ALIGN
+      if (!seg || off + bytes > cap) {
+        seg = { used: 0 }
+        segs.push(seg)
+        off = 0
+      }
+      offsets.set(name, { seg: segs.length - 1, off })
+      seg.used = off + bytes
+      off = seg.used
+    }
+    for (const s of segs) {
+      const size = Math.max(MOMENT_ALIGN, Math.ceil(s.used / 4) * 4)
+      const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+      s.m = kernels.device.createBuffer({ size, usage })
+      s.v = kernels.device.createBuffer({ size, usage })
+      densePools.push(s.m, s.v)
+    }
+    denseLayout = { segs, offsets }
+  }
   // Weight decay groups of the desktop client (training/adamw.py): no decay on 1-D tensors,
   // embeddings, loop FiLM and loop embeddings, or the DeltaNet alpha/beta projections.
   const decays = (name) => {
@@ -93,12 +125,25 @@ async function createOptimizer(kernels, weights, opts = {}) {
     }
 
     let gradIndex = 0
+    ensureDensePools(grads)
     for (const [name, grad] of Object.entries(grads)) {
       const weight = modelStore.viewModel(name)
       if (weight.length !== grad.length) throw new Error(`gradient/weight size mismatch for ${name}`)
       let st = denseState.get(name)
       if (!st) {
-        st = { m: kernels.emptyBf16(grad.shape), v: kernels.emptyBf16(grad.shape) }
+        const loc = denseLayout?.offsets.get(name)
+        if (loc) {
+          const seg = denseLayout.segs[loc.seg]
+          const GpuTensor = window.CrowdGPTWebGPUKernels?.GpuTensor
+          const view = buf => {
+            const t = new GpuTensor(kernels, buf, grad.shape, loc.off)
+            t.destroy = () => {}
+            return t
+          }
+          st = { m: view(seg.m), v: view(seg.v), pooled: true }
+        } else {
+          st = { m: kernels.emptyBf16(grad.shape), v: kernels.emptyBf16(grad.shape) }
+        }
         denseState.set(name, st)
       }
       await kernels.adamwBf16(weight, grad, st.m, st.v, desktop
@@ -162,9 +207,13 @@ async function createOptimizer(kernels, weights, opts = {}) {
 
   function destroy() {
     for (const st of denseState.values()) {
+      if (st.pooled) continue
       try { st.m?.destroy?.() } catch {}
       try { st.v?.destroy?.() } catch {}
     }
+    for (const buf of densePools) { try { buf.destroy() } catch {} }
+    densePools.length = 0
+    denseLayout = null
     denseState.clear()
     engramState.clear()
     baseEngramRows.clear()

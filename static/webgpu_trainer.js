@@ -57,6 +57,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     applied: 0,
     skipped: 0,
     windowMicro: 0,
+    // A trainer runs one task. After the upload, a failure or Reset, it is spent, and the page
+    // asks the coordinator for a new task (with freshly loaded weights) on the next Start.
+    spent: false,
+    uploading: false,
   }
   let acc = null
   const dropAcc = () => {
@@ -95,7 +99,6 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   let ticker = 0
   let stepStartedAt = 0
   let generation = 0
-  const pendingOptimizers = []
   const disposeOptimizer = async (opt, report = false) => {
     if (!opt || typeof opt.destroy !== 'function') return
     const before = Number(gpu.vramUsedGb || 0)
@@ -189,6 +192,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         capturePredictions: r === passes - 1, chunkBytes,
         cacheLogits, logitsBudgetBytes,
       })
+      if (myGeneration !== generation) {
+        try { (desktop ? window.CrowdGPTWebGPUV17?.destroyCache : window.CrowdGPTWebGPUForward?.destroyCache)?.(f.cache) } catch {}
+        return { cancelled: true }
+      }
       if (r === 0) phaseLog('Forward pass done; starting backward.')
       if (desktop && !acc) acc = { grads: {}, wteRows: new Map(), engramRows: new Map() }
       const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
@@ -272,7 +279,8 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   }
 
   async function uploadDelta() {
-    if (state.uploaded || !optimizer || !client || !window.CrowdGPTWebGPUDelta) return
+    if (state.uploaded) return 'sent'
+    if (!optimizer || !client || !window.CrowdGPTWebGPUDelta) return 'failed'
     const D = window.CrowdGPTWebGPUDelta
     const count = state.lossCount
     const mean = count ? state.lossSum / count : NaN
@@ -356,62 +364,135 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         pct: 100,
       })
       setTimeout(() => ui()?.hideProgress?.(), 2200)
+      return duplicate ? 'duplicate' : 'sent'
     } catch (e) {
       ui()?.hideProgress?.()
       const detail = typeof e?.detail === 'string' ? e.detail : (e?.detail ? JSON.stringify(e.detail) : '')
       window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}${detail ? ` ${detail}` : ''}` })
       console.error('Delta upload failed:', e)
+      return 'failed'
     }
+  }
+
+  // Frees the gradient accumulator and the optimizer once no step is in flight. It runs once,
+  // and released() hands its promise to the page.
+  let freeing = null
+  function releaseGpuState(report = false) {
+    if (!freeing) freeing = (async () => {
+      while (state.busy) await new Promise(resolve => setTimeout(resolve, 25))
+      dropAcc()
+      embBase = null
+      setEmbShift(null)
+      const opt = optimizer
+      optimizer = null
+      if (opt) await disposeOptimizer(opt, report)
+      else if (report) {
+        const message = window.CrowdGPTI18N
+          ? window.CrowdGPTI18N.t('Reset done; optimizer buffers were already free.')
+          : 'Reset done; optimizer buffers were already free.'
+        window.CrowdGPTBrowserTrainer?.update({ log: message })
+      }
+    })()
+    return freeing
+  }
+
+  // Ends this trainer's task without an upload (Reset, a closed task, a lost device).
+  async function retire(status, message) {
+    if (state.spent) return
+    generation += 1
+    state.running = false
+    state.paused = false
+    state.spent = true
+    window.CrowdGPTBrowserTrainer?.hideProgress?.()
+    client?.stopHeartbeat?.()
+    if (ticker) { clearInterval(ticker); ticker = 0 }
+    stepStartedAt = 0
+    if (status === 'idle') {
+      window.CrowdGPTBrowserTrainer?.update({
+        status: 'idle',
+        step: 0,
+        totalSteps: state.totalSteps,
+        elapsed: 0,
+        tps: 0,
+        loss: null,
+        predictions: [],
+        prompt: '',
+        points: [],
+        vram: Number(gpu.vramUsedGb || 0),
+        vramPeak: Number(gpu.vramPeakGb || 0),
+      })
+    } else {
+      window.CrowdGPTBrowserTrainer?.update({ status, tps: 0, ...(message ? { log: message } : {}) })
+    }
+    await releaseGpuState(status === 'idle')
   }
 
   async function loop() {
     if (state.busy) return
     state.busy = true
+    const myGeneration = generation
     let completed = false
+    let failed = null
     try {
       while (state.running && !state.paused && state.step < state.totalSteps) {
-        await stepOnce()
+        const r = await stepOnce()
+        if (r?.cancelled) break
         if (state.running && !state.paused && state.step < state.totalSteps && document.visibilityState === 'visible') {
           await new Promise(resolve => setTimeout(resolve, 0))
         }
       }
       if (state.running && !state.paused && state.step >= state.totalSteps) completed = true
     } catch (e) {
-      state.running = false
-      client?.stopHeartbeat?.()
-      window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
-      window.CrowdGPTBrowserTrainer?.update({ log: `Training failed: ${e.message}` })
-      window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: e.message || String(e) } }))
-      console.error('WebGPU training failed:', e)
+      // A step cancelled by Reset can throw on buffers freed under it, which is not a failure.
+      if (myGeneration === generation) failed = e
     } finally {
       state.busy = false
-      while (pendingOptimizers.length) disposeOptimizer(pendingOptimizers.shift(), true)
       while (pendingShifts.length) { try { pendingShifts.shift().destroy() } catch {} }
+    }
+    if (failed) {
+      state.running = false
+      state.spent = true
+      client?.stopHeartbeat?.()
+      if (ticker) { clearInterval(ticker); ticker = 0 }
+      window.CrowdGPTBrowserTrainer?.update({ status: 'failed', tps: 0, log: `Training failed: ${failed.message}` })
+      window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: failed.message || String(failed) } }))
+      console.error('WebGPU training failed:', failed)
+      await releaseGpuState()
+      return
     }
     if (completed) {
       state.running = false
+      state.uploading = true
       if (ticker) { clearInterval(ticker); ticker = 0 }
       window.CrowdGPTBrowserTrainer?.update({
-        status: 'done',
+        status: 'uploading',
         step: state.step,
         totalSteps: state.totalSteps,
         elapsed: state.elapsed,
         tps: 0,
         log: 'WebGPU training task complete.',
       })
-      await uploadDelta()
+      const result = await uploadDelta()
       client?.stopHeartbeat?.()
+      state.uploading = false
+      state.spent = true
+      window.CrowdGPTBrowserTrainer?.update({ status: result === 'failed' ? 'failed' : 'done' })
+      await releaseGpuState()
     }
   }
 
   return {
     name: 'WebGPU trainer',
     precision: 'fp32',
+    get spent() { return state.spent },
+    get uploading() { return state.uploading },
+    // Resolves once a spent trainer has freed its optimizer and gradients. Its last step can
+    // still be running when Reset ends it, so the page waits for this before the next task.
+    released() { return freeing || Promise.resolve() },
     async start() {
-      if (state.running) return
+      if (state.running || state.spent) return
       while (state.busy) await new Promise(resolve => setTimeout(resolve, 50))
-      if (state.running) return
-      if (state.step >= state.totalSteps) await this.reset()
+      if (state.running || state.spent) return
       state.running = true
       state.paused = false
       if (!state.startedAt) state.startedAt = performance.now()
@@ -478,55 +559,15 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       })
       return loop()
     },
+    // Reset ends the task. The page then hands it back to the coordinator.
     async reset() {
-      generation += 1
-      state.running = false
-      state.paused = false
-      window.CrowdGPTBrowserTrainer?.hideProgress?.()
-      client?.stopHeartbeat?.()
-      if (ticker) { clearInterval(ticker); ticker = 0 }
-      stepStartedAt = 0
-      state.step = 0
-      state.elapsed = 0
-      state.startedAt = 0
-      state.lossSum = 0
-      state.lossSq = 0
-      state.lossCount = 0
-      state.lastLoss = null
-      state.tokensProcessed = 0
-      state.uploaded = false
-      state.applied = 0
-      state.skipped = 0
-      dropAcc()
-      embBase = null
-      setEmbShift(null)
-      let disposal = Promise.resolve()
-      if (optimizer) {
-        const opt = optimizer
-        optimizer = null
-        if (state.busy) pendingOptimizers.push(opt)
-        else disposal = disposeOptimizer(opt, true)
-      } else if (!state.busy) {
-        const message = window.CrowdGPTI18N
-          ? window.CrowdGPTI18N.t('Reset done; optimizer buffers were already free.')
-          : 'Reset done; optimizer buffers were already free.'
-        window.CrowdGPTBrowserTrainer?.update({ log: message })
-      }
-      window.CrowdGPTBrowserTrainer?.state &&
-        window.CrowdGPTBrowserTrainer.update({
-          status: 'idle',
-          step: 0,
-          totalSteps: state.totalSteps,
-          elapsed: 0,
-          tps: 0,
-          loss: null,
-          predictions: [],
-          prompt: '',
-          points: [],
-          vram: Number(gpu.vramUsedGb || 0),
-      vramPeak: Number(gpu.vramPeakGb || 0),
-        })
-      await disposal
+      if (state.uploading) return
+      await retire('idle')
+    },
+    // The coordinator closed the task or the device is gone. Stop without an upload.
+    async abandon(message) {
+      if (state.uploading) return
+      await retire('failed', message)
     },
   }
 }

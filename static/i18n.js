@@ -192,7 +192,11 @@ const DATA = {
     "{used} GB used": "{used} Go utilisés",
     "Complete": "Terminé",
     "Done": "Terminé",
-    "The browser could not store the weights, so they are read from the network.": "Le navigateur n'a pas pu stocker les poids, ils sont donc lus depuis le réseau."
+    "The browser could not store the weights, so they are read from the network.": "Le navigateur n'a pas pu stocker les poids, ils sont donc lus depuis le réseau.",
+    "Sending the delta": "Envoi du delta",
+    "Sending…": "Envoi…",
+    "The coordinator closed this task.": "Le coordinateur a fermé cette tâche.",
+    "The coordinator has blocked this client for now.": "Le coordinateur a bloqué ce client pour le moment."
   },
   es: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -385,7 +389,11 @@ const DATA = {
     "{used} GB used": "{used} GB usados",
     "Complete": "Completado",
     "Done": "Hecho",
-    "The browser could not store the weights, so they are read from the network.": "El navegador no pudo guardar los pesos, así que se leen desde la red."
+    "The browser could not store the weights, so they are read from the network.": "El navegador no pudo guardar los pesos, así que se leen desde la red.",
+    "Sending the delta": "Enviando el delta",
+    "Sending…": "Enviando…",
+    "The coordinator closed this task.": "El coordinador cerró esta tarea.",
+    "The coordinator has blocked this client for now.": "El coordinador ha bloqueado este cliente por ahora."
   },
   de: {
     "8 GB VRAM": "8 GB VRAM",
@@ -578,7 +586,11 @@ const DATA = {
     "{used} GB used": "{used} GB belegt",
     "Complete": "Abgeschlossen",
     "Done": "Fertig",
-    "The browser could not store the weights, so they are read from the network.": "Der Browser konnte die Gewichte nicht speichern, daher werden sie aus dem Netz gelesen."
+    "The browser could not store the weights, so they are read from the network.": "Der Browser konnte die Gewichte nicht speichern, daher werden sie aus dem Netz gelesen.",
+    "Sending the delta": "Delta wird gesendet",
+    "Sending…": "Wird gesendet…",
+    "The coordinator closed this task.": "Der Koordinator hat diese Aufgabe beendet.",
+    "The coordinator has blocked this client for now.": "Der Koordinator hat diesen Client vorerst gesperrt."
   },
   pt: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -771,7 +783,11 @@ const DATA = {
     "{used} GB used": "{used} GB usados",
     "Complete": "Concluído",
     "Done": "Concluído",
-    "The browser could not store the weights, so they are read from the network.": "O navegador não conseguiu guardar os pesos, por isso são lidos da rede."
+    "The browser could not store the weights, so they are read from the network.": "O navegador não conseguiu guardar os pesos, por isso são lidos da rede.",
+    "Sending the delta": "A enviar o delta",
+    "Sending…": "A enviar…",
+    "The coordinator closed this task.": "O coordenador fechou esta tarefa.",
+    "The coordinator has blocked this client for now.": "O coordenador bloqueou este cliente por agora."
   },
   ja: {
     "8 GB VRAM": "8 GB VRAM",
@@ -964,7 +980,11 @@ const DATA = {
     "{used} GB used": "{used} GB 使用中",
     "Complete": "完了",
     "Done": "完了",
-    "The browser could not store the weights, so they are read from the network.": "ブラウザに重みを保存できなかったため、重みはネットワークから読み込まれます。"
+    "The browser could not store the weights, so they are read from the network.": "ブラウザに重みを保存できなかったため、重みはネットワークから読み込まれます。",
+    "Sending the delta": "delta を送信中",
+    "Sending…": "送信中…",
+    "The coordinator closed this task.": "コーディネーターがこのタスクを終了しました。",
+    "The coordinator has blocked this client for now.": "コーディネーターがこのクライアントを一時的にブロックしています。"
   },
   zh: {
     "8 GB VRAM": "8 GB 显存",
@@ -1157,7 +1177,11 @@ const DATA = {
     "{used} GB used": "已用 {used} GB",
     "Complete": "完成",
     "Done": "完成",
-    "The browser could not store the weights, so they are read from the network.": "浏览器无法存储权重，因此权重将从网络读取。"
+    "The browser could not store the weights, so they are read from the network.": "浏览器无法存储权重，因此权重将从网络读取。",
+    "Sending the delta": "正在发送 delta",
+    "Sending…": "发送中…",
+    "The coordinator closed this task.": "协调器已关闭此任务。",
+    "The coordinator has blocked this client for now.": "协调器暂时阻止了此客户端。"
   }
 }
 const LANG_TAGS = { en: 'en', fr: 'fr', es: 'es', de: 'de', pt: 'pt-PT', zh: 'zh-Hans', ja: 'ja' }

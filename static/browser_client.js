@@ -330,6 +330,7 @@ class Coordinator {
         continue
       }
       opts.onProgress?.({ phase: 'finalize', loaded: bytes.byteLength, total: bytes.byteLength, chunks, index: chunks })
+      this._handOver(meta)
       // One 15 minute budget for the whole finalize, every post and poll included.
       const deadline = Date.now() + UPLOAD_BUDGET_MS
       const left = () => Math.max(0, deadline - Date.now())
@@ -367,6 +368,13 @@ class Coordinator {
     }
   }
 
+  // The whole delta is about to reach the coordinator, which can take it in even if this tab
+  // never hears back. From here releaseTask() keeps the task, as the desktop does after its
+  // hand-over, because a release would make the coordinator drop the delta.
+  _handOver(meta) {
+    if (meta?.taskId) this._handedOver = String(meta.taskId)
+  }
+
   async submitDelta(bytes, meta = {}, opts = {}) {
     const body = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     const directLimit = 64 * 1024 * 1024
@@ -377,6 +385,7 @@ class Coordinator {
         'Content-Type': 'application/octet-stream',
         'Content-Encoding': 'gzip',
       }
+      this._handOver(meta)
       let r = null
       try {
         r = await fetch(`${this.server}/fl/submit`, { method: 'POST', headers, body })
@@ -406,14 +415,32 @@ class Coordinator {
       try {
         const qs = hb.taskId ? `?taskId=${encodeURIComponent(hb.taskId)}` : ''
         const r = await fetch(`${this.server}/fl/heartbeat${qs}`, { headers: this.headers() })
-        if (!r.ok) return
+        if (!r.ok || hb.stopped) return
         const j = await r.json().catch(() => ({}))
+        if (hb.stopped) return
         if (j.status === 'blocked') opts.onBlocked?.()
         else if (hb.taskId && j.task === 'gone') opts.onGone?.()
       } catch {}
     }
     beat()
     hb.timer = setInterval(beat, interval)
+  }
+
+  // Gives an assigned task back (/fl/task/release), so its pool can fill the seat instead of
+  // waiting for a delta that will not come. 409 means the delta is already in. A task whose
+  // delta went out is never given back (see _handOver).
+  async releaseTask(taskId, opts = {}) {
+    if (!taskId || String(taskId) === this._handedOver) return false
+    try {
+      const r = await fetch(`${this.server}/fl/task/release?taskId=${encodeURIComponent(taskId)}`, {
+        method: 'POST',
+        headers: this.headers(),
+        keepalive: Boolean(opts.keepalive),
+      })
+      return r.ok || r.status === 409
+    } catch {
+      return false
+    }
   }
 
   stopHeartbeat() {

@@ -35,15 +35,52 @@ const state = {
 let backend = null
 let gpu = null
 let liveController = null
+let latestPrep = null // the controller of the newest startPrepare, running or not
 let pendingStart = false
 let webgpuFailed = false
 let lossNoteState = { key: 'Live curve during training', vars: null }
-const DEVICE_STATE_KEYS = { idle: 'Waiting', running: 'Running', paused: 'Paused', done: 'Done' }
+const DEVICE_STATE_KEYS = { idle: 'Waiting', running: 'Running', paused: 'Paused', uploading: 'Running', done: 'Done', failed: 'Error' }
 const TASK_TITLE_KEYS = {
   idle: 'Ready when you are',
   running: 'Training in progress',
   paused: 'Training paused',
+  uploading: 'Sending the delta',
   done: 'Task complete',
+  failed: 'Training stopped',
+}
+// The task this tab holds and has not delivered yet. It goes back to the coordinator on Reset,
+// on a failure and when the page is closed, so the pool does not wait for a delta that won't come.
+let openTask = null
+function releaseOpenTask(opts = {}) {
+  const task = openTask
+  openTask = null
+  if (task) Promise.resolve(task.client.releaseTask?.(task.id, opts)).catch(() => {})
+}
+// A trainer that was let go can still be in its last step and still hold its optimizer and
+// gradients. The next task waits for gpuFree, as Start did before, so two trainers never share
+// the GPU. Stop a trainer (reset or abandon) before you detach it.
+let gpuFree = Promise.resolve()
+function detachBackend() {
+  const b = backend
+  backend = null
+  if (b?.released) gpuFree = Promise.all([gpuFree, Promise.resolve(b.released()).catch(() => {})])
+}
+// The coordinator dropped the task, or this client. Stop working on it. A delta that is being
+// built or sent carries on, as the desktop does after its hand-over.
+function taskClosed(id, message) {
+  if (!openTask || openTask.id !== id) return
+  const b = backend
+  if (b?.uploading) return
+  openTask = null
+  if (liveController) { liveController.abort(); liveController = null }
+  if (b && !b.spent) {
+    // The trainer logs the message as it stops.
+    if (b.abandon) b.abandon(message)
+    else log(message)
+    detachBackend()
+  } else {
+    log(message)
+  }
 }
 function setLossNote(key, vars = null) {
   lossNoteState = { key, vars }
@@ -89,8 +126,26 @@ function hideCrashModal() {
 window.addEventListener('crowdgpt-gpu-lost', ev => {
   const reason = ev?.detail?.message || t('unknown reason')
   log(t('GPU device lost: {reason}', { reason }))
-  window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
+  gpu = null
+  const b = backend
+  // A spent trainer holds a finished task, which keeps its result.
+  const active = Boolean(liveController || (b && !b.spent))
+  if (liveController) { liveController.abort(); liveController = null }
+  // A delta that is being built or sent carries on. Anything else stops here.
+  if (!b?.uploading) {
+    if (b && !b.spent) {
+      b.abandon?.()
+      detachBackend()
+    }
+    if (active) window.CrowdGPTBrowserTrainer?.update({ status: 'failed' })
+  }
   showCrashModal(reason)
+})
+window.addEventListener('pagehide', () => releaseOpenTask({ keepalive: true }))
+window.addEventListener('beforeunload', ev => {
+  if (!openTask) return
+  ev.preventDefault()
+  ev.returnValue = ''
 })
 window.addEventListener('crowdgpt-training-failed', ev => {
   showCrashModal(ev?.detail?.message || '')
@@ -114,8 +169,17 @@ function setStatus(status) {
   const start = $('#btn-start')
   const pause = $('#btn-pause')
   const reset = $('#btn-reset')
-  if (status === 'idle') {
-    start.disabled = false; start.textContent = t('Start training')
+  if (status === 'idle' || status === 'failed') {
+    if (liveController) {
+      start.disabled = true; start.textContent = t('Preparing…')
+      reset.disabled = false
+    } else {
+      start.disabled = false; start.textContent = t('Start training')
+      reset.disabled = status === 'idle'
+    }
+    pause.disabled = true; pause.textContent = t('Pause')
+  } else if (status === 'uploading') {
+    start.disabled = true; start.textContent = t('Sending…')
     pause.disabled = true; pause.textContent = t('Pause')
     reset.disabled = true
   } else if (status === 'running') {
@@ -144,9 +208,13 @@ function renderMetrics() {
   $('#progress-number').textContent = `${pct}%`
   $('#progress-fill').style.width = `${pct}%`
   $('#progress-step').textContent = t('Step {n} of {total}', { n: state.step, total: state.totalSteps })
+  const perStep = state.step > 0 ? state.elapsed / state.step : 0
   $('#progress-time').textContent = state.status === 'running'
-    ? t('About {time} left', { time: fmtTime(Math.max(0, (state.totalSteps - state.step) * 0.3)) })
-    : state.status === 'paused' ? t('Paused') : state.status === 'done' ? t('Task finished') : t('No task running')
+    ? (perStep ? t('About {time} left', { time: fmtTime(Math.max(0, (state.totalSteps - state.step) * perStep)) }) : t('Running…'))
+    : state.status === 'paused' ? t('Paused')
+      : state.status === 'uploading' ? t('Sending the delta')
+        : state.status === 'done' ? t('Task finished')
+          : state.status === 'failed' ? t('Training stopped') : t('No task running')
   $('#metric-tps').textContent = state.tps ? Math.round(state.tps).toLocaleString('en-US') : '0'
   $('#metric-loss').textContent = state.loss == null ? '–' : state.loss.toFixed(3)
   const live = Number(state.vram) || 0
@@ -168,9 +236,11 @@ function renderMetrics() {
     : state.adapter === 'Not supported' ? t('Not supported') : state.adapter
   $('#backend-summary').textContent = state.status === 'running' ? t('Task running')
     : state.status === 'paused' ? t('Task paused')
-      : state.status === 'done' ? t('Task complete')
-        : gpu ? t('WebGPU ready ({precision})', { precision: gpu.precision })
-          : backend ? t('Backend connected') : t('Not connected yet')
+      : state.status === 'uploading' ? t('Sending the delta')
+        : state.status === 'done' ? t('Task complete')
+          : state.status === 'failed' ? t('Training stopped')
+            : gpu ? t('WebGPU ready ({precision})', { precision: gpu.precision })
+              : backend ? t('Backend connected') : t('Not connected yet')
 }
 function renderPredictions() {
   const started = state.status !== 'idle'
@@ -303,6 +373,7 @@ function tick() {
   renderChart()
 }
 function startPreview() {
+  if (backend?.spent) detachBackend()
   if (backend && typeof backend.start === 'function') return backend.start()
   if (liveController) return
   return startPrepare()
@@ -326,11 +397,19 @@ function resumePreview() {
 }
 function resetAll() {
   if (liveController) { liveController.abort(); liveController = null }
-  if (backend && typeof backend.reset === 'function') return backend.reset()
+  const b = backend
+  if (b?.uploading) return
+  releaseOpenTask()
   resetDataCard()
-  const wasActive = state.status !== 'idle'
+  if (b && typeof b.reset === 'function') {
+    const stopping = b.spent ? null : b.reset()
+    detachBackend()
+    if (stopping) return stopping
+  }
+  // Only the preview simulation gets this line, not a task that already stopped.
+  const preview = !b && state.status !== 'idle' && state.status !== 'failed'
   resetPreview()
-  if (wasActive) log(t('Preview reset.'))
+  if (preview) log(t('Preview reset.'))
 }
 
 function isLinuxDesktop() {
@@ -354,8 +433,15 @@ function showUnsupported(software = false) {
     const el = $(sel); if (el) el.hidden = true
   }
 }
-async function ensureGpu() {
-  if (gpu && gpu.kernels) return gpu
+// One WebGPU init at a time. A Start clicked while the page is still compiling the kernels
+// waits for that init instead of creating a second device.
+let gpuInit = null
+function ensureGpu() {
+  if (gpu && gpu.kernels) return Promise.resolve(gpu)
+  if (!gpuInit) gpuInit = initGpuDevice().finally(() => { gpuInit = null })
+  return gpuInit
+}
+async function initGpuDevice() {
   if (!window.CrowdGPTWebGPU) throw new Error(t('WebGPU backend script missing.'))
   if (!window.CrowdGPTWebGPUKernels) throw new Error(t('WebGPU kernels script missing.'))
   gpu = await window.CrowdGPTWebGPU.init()
@@ -642,6 +728,12 @@ async function startPrepare() {
     return
   }
   pendingStart = false
+  // Set before the first await, so a second Start while the kernels compile finds it.
+  const ctrl = new AbortController()
+  liveController = ctrl
+  latestPrep = ctrl
+  // Run again and Start after a failure begin a new run, so clear what the last one left.
+  if (state.status !== 'idle') resetPreview()
   if (startBtn) {
     startBtn.disabled = true
     startBtn.textContent = t('Preparing…')
@@ -649,18 +741,24 @@ async function startPrepare() {
   let g
   try { g = await ensureGpu() }
   catch (e) {
+    if (liveController === ctrl) liveController = null
+    if (ctrl.signal.aborted) return
     log(t('WebGPU unavailable: {message}', { message: e.message }))
     setDataState('Error')
     showUnsupported()
     if (startBtn) { startBtn.disabled = true; startBtn.textContent = t('Start training') }
     return
   }
-  const ctrl = new AbortController()
-  liveController = ctrl
+  if (ctrl.signal.aborted) return
   const resetBtn = $('#btn-reset')
   if (resetBtn) resetBtn.disabled = false
+  await gpuFree
+  if (ctrl.signal.aborted) return
   let readyTrainer = null
   let client = null
+  // The task this preparation got. A preparation that Reset stopped only ever hands back this
+  // one, and leaves the card, the popup and Start alone once a newer preparation runs.
+  let myTask = null
   $('#data-pool').textContent = t('Connecting…')
   $('#data-task').textContent = t('None')
   $('#data-dataset').textContent = t('Not loaded')
@@ -700,7 +798,17 @@ async function startPrepare() {
     })
     if (ctrl.signal.aborted) return
     const task = String(md.taskId || 'assigned')
-    client.startHeartbeat(task)
+    if (md.taskId) {
+      const id = String(md.taskId)
+      myTask = { client, id }
+      openTask = myTask
+      client.startHeartbeat(id, {
+        onGone: () => taskClosed(id, t('The coordinator closed this task.')),
+        onBlocked: () => taskClosed(id, t('The coordinator has blocked this client for now.')),
+      })
+    } else {
+      client.startHeartbeat(task)
+    }
     $('#data-task').textContent = task.length > 14 ? `${task.slice(0, 12)}…` : task
     const total = Number(md.shardConfig?.total || 2)
     $('#data-pool').textContent = total === 1 ? t('Solo (power)') : t('Pool {fill}/{size}', { fill: total, size: total })
@@ -722,6 +830,7 @@ async function startPrepare() {
         const detail = $('#unsupported-detail')
         if (detail) detail.textContent = message
         setDataState('Error')
+        releaseOpenTask()
         showUnsupported()
         return
       }
@@ -779,7 +888,7 @@ async function startPrepare() {
       })
       const urls = {}
       for (const f of CrowdGPTBrowserClient.weightUrls(md)) urls[f.role] = f.url
-      g.weights = await CrowdGPTWebGPUModel.loadWeightsFromUrls(g.kernels, {
+      const loaded = await CrowdGPTWebGPUModel.loadWeightsFromUrls(g.kernels, {
         urls,
         config: CrowdGPTWebGPUModel.configFromMeta(md),
         signal: ctrl.signal,
@@ -809,6 +918,12 @@ async function startPrepare() {
           }))
         },
       })
+      // The loader can finish after Reset. Then these weights belong to no task.
+      if (ctrl.signal.aborted) {
+        try { loaded?.destroy?.() } catch {}
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      g.weights = loaded
       hideProgressPopup()
       $('#data-weights').textContent = t('Loaded on GPU (bf16)')
       window.CrowdGPTBrowserTrainer?.update({
@@ -832,30 +947,35 @@ async function startPrepare() {
     }))
   } catch (e) {
     client?.stopHeartbeat?.()
-    hideProgressPopup()
-    if (e.name === 'AbortError') {
-      log(t('Task preparation stopped.'))
-      resetDataCard()
-    } else {
-      const message = errorText(e)
-      log(t('Task preparation failed: {message}', { message }))
-      setDataState('Error')
-      if (/out of memory|device lost|WebGPU|buffer size|createBuffer/i.test(message)) showCrashModal(message)
+    if (latestPrep === ctrl) {
+      hideProgressPopup()
+      if (e.name === 'AbortError') {
+        log(t('Task preparation stopped.'))
+        resetDataCard()
+      } else {
+        const message = errorText(e)
+        log(t('Task preparation failed: {message}', { message }))
+        setDataState('Error')
+        if (/out of memory|device lost|WebGPU|buffer size|createBuffer/i.test(message)) showCrashModal(message)
+      }
     }
   } finally {
-    hideProgressPopup()
+    const current = latestPrep === ctrl
+    if (current) hideProgressPopup()
     if (liveController === ctrl) liveController = null
+    // No trainer came out of it. Hand the task back if this preparation still holds it.
+    if (!readyTrainer && myTask && openTask === myTask) releaseOpenTask()
     if (readyTrainer) {
       Promise.resolve(readyTrainer.start()).catch(e => {
         const message = errorText(e)
         client?.stopHeartbeat?.()
         log(t('Training failed: {message}', { message }))
-        window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
+        window.CrowdGPTBrowserTrainer?.update({ status: 'failed' })
         showCrashModal(message)
       })
     } else {
       client?.stopHeartbeat?.()
-      if (startBtn) {
+      if (startBtn && current) {
         startBtn.disabled = false
         startBtn.textContent = t('Start training')
       }
@@ -1007,6 +1127,8 @@ window.CrowdGPTBrowserTrainer = {
         predictionsChanged = true
       } else if (k === 'status') {
         setStatus(snapshot[k])
+        if (snapshot[k] === 'done') openTask = null
+        else if (snapshot[k] === 'failed') releaseOpenTask()
         metricsChanged = true
       } else {
         if (k === 'totalSteps' && state.totalSteps !== snapshot[k]) pointsChanged = true

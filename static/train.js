@@ -597,33 +597,85 @@ function resetDataCard() {
 let signedInName = ''
 let accountNote = ''
 let anonymousMode = false
+const DEFAULT_SERVER_URL = window.CrowdGPTBrowserClient?.DEFAULT_SERVER || 'https://server.crowdgpt.net'
+// The coordinator client of the latest task. A task keeps the account it was assigned to, so the
+// account can only change before a task is assigned or after it ends.
+let taskClient = null
+function accountLocked() {
+  return Boolean(taskClient?.holdsTask)
+}
+function accountLockedText() {
+  return t('You can change the account when this task ends, or after Reset.')
+}
+function currentServer() {
+  return window.CrowdGPTBrowserClient?.savedServer?.() || DEFAULT_SERVER_URL
+}
+function storedSession() {
+  return window.CrowdGPTBrowserClient?.storedSession?.() || null
+}
 function hasStoredToken() {
-  try { return Boolean(localStorage.getItem('crowdgpt_token') || sessionStorage.getItem('crowdgpt_token')) } catch { return false }
+  return storedSession()?.server === currentServer()
 }
-function clearStoredToken() {
-  try { localStorage.removeItem('crowdgpt_token'); sessionStorage.removeItem('crowdgpt_token') } catch {}
+// The server typed in a form, as an origin. Empty means the default server, null a bad address.
+function typedServer(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return DEFAULT_SERVER_URL
+  const normalize = window.CrowdGPTBrowserClient?.normalizeServer
+  return normalize ? normalize(raw) : raw.replace(/\/+$/, '')
 }
-function savedServerUrl() {
-  try { return localStorage.getItem('crowdgpt_server') || 'https://server.crowdgpt.net' } catch { return 'https://server.crowdgpt.net' }
+function fillServerFields() {
+  const server = currentServer()
+  for (const id of ['#login-server', '#reg-server']) {
+    const input = $(id); if (input) input.value = server
+  }
 }
-function saveServerUrl(value) {
-  const server = String(value || '').trim().replace(/\/+$/, '') || 'https://server.crowdgpt.net'
-  try { localStorage.setItem('crowdgpt_server', server) } catch {}
-  return server
+// Ends a session on the server that issued it. The token is forgotten here at once.
+function endSession(session) {
+  const C = window.CrowdGPTBrowserClient
+  if (!session?.token || !C) return
+  const c = new C.Coordinator({ server: session.server, token: session.token })
+  if (typeof c.logout !== 'function') return
+  c.logout().then(ok => { if (!ok) log(t('The server did not confirm the sign-out.')) })
+}
+// Before a task is assigned, a new account applies at once. A wait for a pool starts again with
+// it, and a Start that waited for a sign-in goes ahead.
+function accountChanged() {
+  if (liveController) {
+    const old = liveController
+    liveController = null
+    old.abort()
+    setTimeout(() => { if (!liveController) startPrepare() }, 120)
+  } else if (pendingStart && !backend) {
+    pendingStart = false
+    startPrepare()
+  }
 }
 function setAccount(name, note = '') {
   signedInName = name || ''
   accountNote = note || ''
+  renderAccount()
+}
+// The Account row names the server too when it is not the default one. While a task runs it shows
+// that task's server, and its buttons are off and say why.
+function renderAccount() {
+  const locked = accountLocked()
+  const server = locked ? taskClient.server : currentServer()
+  const host = server === DEFAULT_SERVER_URL ? '' : server.replace(/^[a-z]+:\/\//, '')
+  const who = signedInName || (anonymousMode ? t('Anonymous') : t('Not signed in'))
   const el = $('#data-account')
-  if (el) {
-    el.textContent = signedInName
-      ? (accountNote ? `${signedInName} - ${accountNote}` : signedInName)
-      : (anonymousMode ? t('Anonymous') : t('Not signed in'))
-  }
+  if (el) el.textContent = [who, signedInName && accountNote, host].filter(Boolean).join(' - ')
   const sw = $('#btn-signin')
   if (sw) {
     sw.hidden = !(signedInName || anonymousMode)
     sw.textContent = signedInName ? t('Switch') : t('Sign in')
+    sw.disabled = locked
+    sw.title = locked ? accountLockedText() : ''
+  }
+  const out = $('#btn-signout')
+  if (out) {
+    out.hidden = !signedInName
+    out.disabled = locked
+    out.title = locked ? accountLockedText() : ''
   }
 }
 function setLoginMode(mode) {
@@ -653,10 +705,7 @@ function showLogin(show) {
   if (backRow) backRow.hidden = !(show && (hasStoredToken() || anonymousMode))
   if (show) {
     setLoginMode('signin')
-    const server = savedServerUrl()
-    for (const id of ['#login-server', '#reg-server']) {
-      const input = $(id); if (input) input.value = server
-    }
+    fillServerFields()
   }
 }
 function showLoginError(boxId, message) {
@@ -695,7 +744,15 @@ async function submitAuth(isRegister) {
   const rememberInput = isRegister ? $('#reg-remember') : $('#login-remember')
   if (!form || !window.CrowdGPTBrowserClient) return
   showLoginError(boxId, '')
-  const server = saveServerUrl(serverInput?.value)
+  if (accountLocked()) {
+    showLoginError(boxId, accountLockedText())
+    return
+  }
+  const server = typedServer(serverInput?.value)
+  if (!server) {
+    showLoginError(boxId, t('Use an https server address.'))
+    return
+  }
   const username = usernameInput?.value.trim() || ''
   const email = emailInput?.value.trim() || ''
   const password = passInput?.value || ''
@@ -708,26 +765,27 @@ async function submitAuth(isRegister) {
   submit.textContent = t(isRegister ? 'Creating account…' : 'Signing in…')
   try {
     const c = new window.CrowdGPTBrowserClient.Coordinator({ server, token: null })
-    const res = isRegister ? await c.register(username, email, password, remember) : await c.login(username, password, remember)
+    const res = isRegister ? await c.register(username, email, password) : await c.login(username, password)
+    if (accountLocked()) {
+      // A task was assigned while the request was out. It keeps its account, so the new
+      // session ends right away.
+      endSession({ server: c.server, token: c.token })
+      showLoginError(boxId, accountLockedText())
+      return
+    }
+    // The session this one replaces ends on its own server.
+    const previous = storedSession()
+    c.keepSession?.(remember)
+    if (previous && previous.token !== c.token) endSession(previous)
     const name = res?.username || username
     anonymousMode = false
     setAccount(name)
     form.reset()
     if (rememberInput) rememberInput.checked = true
-    for (const id of ['#login-server', '#reg-server']) {
-      const input = $(id); if (input) input.value = savedServerUrl()
-    }
+    fillServerFields()
     showLogin(false)
     log(isRegister ? t('Account created: {name}.', { name }) : t('Signed in as {name}.', { name }))
-    if (liveController) {
-      const old = liveController
-      liveController = null
-      old.abort()
-      setTimeout(() => { if (!liveController) startPrepare() }, 120)
-    } else if (pendingStart && !backend) {
-      pendingStart = false
-      startPrepare()
-    }
+    accountChanged()
   } catch (e) {
     showLoginError(boxId, authErrorText(e, isRegister))
   } finally {
@@ -751,7 +809,7 @@ async function refreshAccount() {
       setAccount(me.username)
       showLogin(false)
     } else {
-      clearStoredToken()
+      window.CrowdGPTBrowserClient.forgetSession?.(c.token)
       setAccount('')
       showLogin(true)
     }
@@ -770,20 +828,42 @@ function initAuth() {
   $('#btn-login-back')?.addEventListener('click', () => showLogin(false))
   $('#btn-signin')?.addEventListener('click', () => { showLogin(true) })
   $('#btn-anon')?.addEventListener('click', () => {
-    clearStoredToken()
+    showLoginError('#login-error', '')
+    if (accountLocked()) {
+      showLoginError('#login-error', accountLockedText())
+      return
+    }
+    const server = typedServer($('#login-server')?.value)
+    if (!server) {
+      showLoginError('#login-error', t('Use an https server address.'))
+      return
+    }
+    endSession(storedSession())
+    window.CrowdGPTBrowserClient?.forgetSession?.()
+    window.CrowdGPTBrowserClient?.saveServer?.(server)
     anonymousMode = true
     setAccount('')
     showLogin(false)
     log(t('Training anonymously.'))
-    if (pendingStart && !backend) {
-      pendingStart = false
-      startPrepare()
-    }
+    accountChanged()
   })
-  const server = savedServerUrl()
-  for (const id of ['#login-server', '#reg-server']) {
-    const input = $(id); if (input) input.value = server
-  }
+  // Sign out ends the session on the server too. A wait for a pool stops with it.
+  $('#btn-signout')?.addEventListener('click', () => {
+    if (accountLocked()) return
+    endSession(storedSession())
+    window.CrowdGPTBrowserClient?.forgetSession?.()
+    anonymousMode = false
+    pendingStart = false
+    if (liveController) {
+      const old = liveController
+      liveController = null
+      old.abort()
+    }
+    setAccount('')
+    showLogin(true)
+    log(t('Signed out.'))
+  })
+  fillServerFields()
 }
 // Tabs of one browser profile share a device id, so the coordinator would give them the same
 // task and both would train it on one GPU. A Web Lock lets one tab prepare or train at a time.
@@ -933,9 +1013,14 @@ async function startPrepare() {
   setDataState('Matching')
   log(t('Connecting to the coordinator…'))
   try {
-    client = new CrowdGPTBrowserClient.Coordinator({ backend: g })
+    // Anonymous means no token, even if another tab signed in meanwhile.
+    client = new CrowdGPTBrowserClient.Coordinator({ backend: g, token: anonymousMode ? null : undefined, onTaskChange: renderAccount })
+    taskClient = client
     if (client.token) {
-      client.me().then(me => { if (me?.username) setAccount(me.username) }).catch(() => {})
+      // A late answer for a wait that was stopped or started again must not bring back the old name.
+      client.me().then(me => {
+        if (me?.username && !ctrl.signal.aborted && taskClient === client) setAccount(me.username)
+      }).catch(() => {})
     } else {
       setAccount('')
       log(t('Not signed in: waiting in the public pool. Sign in with a power-user account to train solo.'))

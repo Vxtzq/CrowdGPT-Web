@@ -134,6 +134,7 @@
 .tr-remember input{width:16px;height:16px;accent-color:var(--ink)}
 .tr-linkbtn{padding:0;border:0;background:none;color:var(--soft);font:inherit;text-decoration:underline;cursor:pointer;margin-left:8px}
 .tr-linkbtn[hidden]{display:none}
+.tr-linkbtn:disabled{opacity:.55;cursor:default;text-decoration:none}
 .tr-prompt{margin:0 0 16px;padding:13px 15px;border-radius:8px;background:var(--wash);font:500 18px/1.4 var(--mono);color:var(--ink)}
 .tr-caret{display:inline-block;width:8px;height:1.05em;margin-inline-start:2px;vertical-align:-2px;background:var(--both);animation:tr-blink 1.1s steps(1) infinite}
 @keyframes tr-blink{50%{opacity:0}}

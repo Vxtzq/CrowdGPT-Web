@@ -256,7 +256,12 @@ const DATA = {
     "Delta upload failed. {message}": "Échec de l'envoi du delta. {message}",
     "Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).": "Gradients non finis à l'étape {n}, étape de l'optimiseur sautée ({skipped}/{limit}).",
     "Coordinator busy (HTTP {status}), trying again in {s} s.": "Coordinateur occupé (HTTP {status}), nouvel essai dans {s} s.",
-    "Coordinator busy (no answer), trying again in {s} s.": "Coordinateur occupé (pas de réponse), nouvel essai dans {s} s."
+    "Coordinator busy (no answer), trying again in {s} s.": "Coordinateur occupé (pas de réponse), nouvel essai dans {s} s.",
+    "Sign out": "Se déconnecter",
+    "Signed out.": "Déconnecté.",
+    "The server did not confirm the sign-out.": "Le serveur n'a pas confirmé la déconnexion.",
+    "You can change the account when this task ends, or after Reset.": "Vous pourrez changer de compte à la fin de cette tâche, ou après Réinitialiser.",
+    "Use an https server address.": "Utilisez une adresse de serveur en https."
   },
   es: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -513,7 +518,12 @@ const DATA = {
     "Delta upload failed. {message}": "Falló la subida del delta. {message}",
     "Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).": "Gradientes no finitos en el paso {n}, se omitió el paso del optimizador ({skipped}/{limit}).",
     "Coordinator busy (HTTP {status}), trying again in {s} s.": "Coordinador ocupado (HTTP {status}), nuevo intento en {s} s.",
-    "Coordinator busy (no answer), trying again in {s} s.": "Coordinador ocupado (sin respuesta), nuevo intento en {s} s."
+    "Coordinator busy (no answer), trying again in {s} s.": "Coordinador ocupado (sin respuesta), nuevo intento en {s} s.",
+    "Sign out": "Cerrar sesión",
+    "Signed out.": "Sesión cerrada.",
+    "The server did not confirm the sign-out.": "El servidor no confirmó el cierre de sesión.",
+    "You can change the account when this task ends, or after Reset.": "Podrás cambiar de cuenta cuando termine esta tarea, o después de Reiniciar.",
+    "Use an https server address.": "Usa una dirección de servidor https."
   },
   de: {
     "8 GB VRAM": "8 GB VRAM",
@@ -770,7 +780,12 @@ const DATA = {
     "Delta upload failed. {message}": "Delta-Upload fehlgeschlagen. {message}",
     "Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).": "Nicht endliche Gradienten in Schritt {n}, Optimiererschritt übersprungen ({skipped}/{limit}).",
     "Coordinator busy (HTTP {status}), trying again in {s} s.": "Koordinator ausgelastet (HTTP {status}), neuer Versuch in {s} s.",
-    "Coordinator busy (no answer), trying again in {s} s.": "Koordinator ausgelastet (keine Antwort), neuer Versuch in {s} s."
+    "Coordinator busy (no answer), trying again in {s} s.": "Koordinator ausgelastet (keine Antwort), neuer Versuch in {s} s.",
+    "Sign out": "Abmelden",
+    "Signed out.": "Abgemeldet.",
+    "The server did not confirm the sign-out.": "Der Server hat die Abmeldung nicht bestätigt.",
+    "You can change the account when this task ends, or after Reset.": "Du kannst das Konto wechseln, wenn diese Aufgabe endet, oder nach Zurücksetzen.",
+    "Use an https server address.": "Nutze eine Serveradresse mit https."
   },
   pt: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -1027,7 +1042,12 @@ const DATA = {
     "Delta upload failed. {message}": "Falha no envio do delta. {message}",
     "Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).": "Gradientes não finitos no passo {n}, passo do otimizador ignorado ({skipped}/{limit}).",
     "Coordinator busy (HTTP {status}), trying again in {s} s.": "Coordenador ocupado (HTTP {status}), nova tentativa dentro de {s} s.",
-    "Coordinator busy (no answer), trying again in {s} s.": "Coordenador ocupado (sem resposta), nova tentativa dentro de {s} s."
+    "Coordinator busy (no answer), trying again in {s} s.": "Coordenador ocupado (sem resposta), nova tentativa dentro de {s} s.",
+    "Sign out": "Terminar sessão",
+    "Signed out.": "Sessão terminada.",
+    "The server did not confirm the sign-out.": "O servidor não confirmou o fim da sessão.",
+    "You can change the account when this task ends, or after Reset.": "Pode mudar de conta quando esta tarefa terminar, ou depois de Reiniciar.",
+    "Use an https server address.": "Use um endereço de servidor https."
   },
   ja: {
     "8 GB VRAM": "8 GB VRAM",
@@ -1284,7 +1304,12 @@ const DATA = {
     "Delta upload failed. {message}": "delta のアップロードに失敗しました。{message}",
     "Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).": "ステップ {n} で非有限の勾配が出たため、オプティマイザーのステップを飛ばしました（{skipped}/{limit}）。",
     "Coordinator busy (HTTP {status}), trying again in {s} s.": "コーディネーターが混み合っています（HTTP {status}）。{s} 秒後に再試行します。",
-    "Coordinator busy (no answer), trying again in {s} s.": "コーディネーターが混み合っています（応答なし）。{s} 秒後に再試行します。"
+    "Coordinator busy (no answer), trying again in {s} s.": "コーディネーターが混み合っています（応答なし）。{s} 秒後に再試行します。",
+    "Sign out": "サインアウト",
+    "Signed out.": "サインアウトしました。",
+    "The server did not confirm the sign-out.": "サーバーがサインアウトを確認しませんでした。",
+    "You can change the account when this task ends, or after Reset.": "このタスクが終わるか、リセットした後にアカウントを変更できます。",
+    "Use an https server address.": "https のサーバーアドレスを使ってください。"
   },
   zh: {
     "8 GB VRAM": "8 GB 显存",
@@ -1541,7 +1566,12 @@ const DATA = {
     "Delta upload failed. {message}": "delta 上传失败。{message}",
     "Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).": "第 {n} 步出现非有限梯度，已跳过优化器步骤（{skipped}/{limit}）。",
     "Coordinator busy (HTTP {status}), trying again in {s} s.": "协调器繁忙（HTTP {status}），{s} 秒后重试。",
-    "Coordinator busy (no answer), trying again in {s} s.": "协调器繁忙（无响应），{s} 秒后重试。"
+    "Coordinator busy (no answer), trying again in {s} s.": "协调器繁忙（无响应），{s} 秒后重试。",
+    "Sign out": "退出登录",
+    "Signed out.": "已退出登录。",
+    "The server did not confirm the sign-out.": "服务器没有确认退出登录。",
+    "You can change the account when this task ends, or after Reset.": "此任务结束后或重置后才能更换账户。",
+    "Use an https server address.": "请使用 https 服务器地址。"
   }
 }
 const LANG_TAGS = { en: 'en', fr: 'fr', es: 'es', de: 'de', pt: 'pt-PT', zh: 'zh-Hans', ja: 'ja' }

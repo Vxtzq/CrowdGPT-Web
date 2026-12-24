@@ -47,17 +47,96 @@ function makeDeviceId() {
   }
 }
 
-function savedToken() {
-  try { return localStorage.getItem('crowdgpt_token') || sessionStorage.getItem('crowdgpt_token') || null } catch { return null }
+// The sign-in token is stored with the server that issued it, and it is only ever sent to that
+// server. crowdgpt_server is the server this page trains with. It changes with a new sign-in, or
+// when the user goes anonymous.
+const TOKEN_KEY = 'crowdgpt_token'
+const TOKEN_SERVER_KEY = 'crowdgpt_token_server'
+const SERVER_KEY = 'crowdgpt_server'
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
+
+// The origin of a coordinator address, or null when it can't be used. A bare host gets https.
+// Plain http is only allowed for this computer, for development.
+function normalizeServer(value) {
+  let text = String(value ?? '').trim()
+  if (!text) return null
+  if (!HAS_SCHEME.test(text)) text = `https://${text}`
+  let url
+  try { url = new URL(text) } catch { return null }
+  if (url.username || url.password) return null
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) return null
+  return url.origin
+}
+
+function savedServer() {
+  try { return normalizeServer(localStorage.getItem(SERVER_KEY)) || DEFAULT_SERVER } catch { return DEFAULT_SERVER }
+}
+
+function saveServer(server) {
+  try { localStorage.setItem(SERVER_KEY, server) } catch {}
+}
+
+// Where an older build sent a token it stored alone. It used the saved address as typed, so only
+// an address with a scheme reached its server. No saved address meant the default server.
+function legacyTokenServer() {
+  const saved = String(localStorage.getItem(SERVER_KEY) || '').trim()
+  if (!saved) return DEFAULT_SERVER
+  return HAS_SCHEME.test(saved) ? normalizeServer(saved) : null
+}
+
+// The stored sign-in as { token, server }, or null. A token from an older build stays tied to
+// the server it was sent to. A token that can't be tied to a server is dropped.
+function storedSession() {
+  try {
+    for (const area of [localStorage, sessionStorage]) {
+      const token = area.getItem(TOKEN_KEY)
+      if (!token) continue
+      const bound = area.getItem(TOKEN_SERVER_KEY)
+      const server = bound === null ? legacyTokenServer() : normalizeServer(bound)
+      if (server) {
+        if (bound === null) area.setItem(TOKEN_SERVER_KEY, server)
+        return { token, server }
+      }
+      area.removeItem(TOKEN_KEY)
+      area.removeItem(TOKEN_SERVER_KEY)
+    }
+  } catch {}
+  return null
+}
+
+function savedToken(server) {
+  const session = storedSession()
+  return session && session.server === normalizeServer(server) ? session.token : null
+}
+
+// Stores a new sign-in with its server, which becomes the server this page trains with.
+function saveSession(server, token, remember = true) {
+  try {
+    const keep = remember ? localStorage : sessionStorage
+    const drop = remember ? sessionStorage : localStorage
+    drop.removeItem(TOKEN_KEY)
+    drop.removeItem(TOKEN_SERVER_KEY)
+    keep.setItem(TOKEN_KEY, token)
+    keep.setItem(TOKEN_SERVER_KEY, server)
+  } catch {}
+  saveServer(server)
+}
+
+// Forgets the stored sign-in. With a token given, only while that token is the stored one.
+function forgetSession(token = null) {
+  try {
+    for (const area of [localStorage, sessionStorage]) {
+      if (token && area.getItem(TOKEN_KEY) !== token) continue
+      area.removeItem(TOKEN_KEY)
+      area.removeItem(TOKEN_SERVER_KEY)
+    }
+  } catch {}
 }
 
 function canUseCacheStorage() {
   if (typeof caches === 'undefined') return false
   try { return location.protocol !== 'file:' } catch { return false }
-}
-
-function savedServer() {
-  try { return localStorage.getItem('crowdgpt_server') || DEFAULT_SERVER } catch { return DEFAULT_SERVER }
 }
 
 async function errorDetail(res) {
@@ -134,9 +213,12 @@ class CoordinatorError extends Error {
 
 class Coordinator {
   constructor(opts = {}) {
-    this.server = String(opts.server || savedServer()).replace(/\/+$/, '')
+    this.server = normalizeServer(opts.server) || savedServer()
     this.backend = opts.backend || null
-    this.token = opts.token !== undefined ? opts.token : savedToken()
+    // A stored token only goes to the server that issued it.
+    this.token = opts.token !== undefined ? opts.token : savedToken(this.server)
+    // Called when the heartbeat starts or stops, so when this client takes up or ends a task.
+    this.onTaskChange = opts.onTaskChange || null
     this.deviceId = opts.deviceId || makeDeviceId()
     let savedTps = 0
     try { savedTps = Number(localStorage.getItem('crowdgpt_webgpu_tps')) || 0 } catch {}
@@ -186,20 +268,8 @@ class Coordinator {
     return h
   }
 
-  _saveToken(token, remember = true) {
-    this.token = token
-    try {
-      if (remember) {
-        localStorage.setItem('crowdgpt_token', token)
-        sessionStorage.removeItem('crowdgpt_token')
-      } else {
-        sessionStorage.setItem('crowdgpt_token', token)
-        localStorage.removeItem('crowdgpt_token')
-      }
-    } catch {}
-  }
-
-  async login(username, password, remember = true) {
+  // login() and register() keep the new token on this client only. keepSession() stores it.
+  async login(username, password) {
     const r = await fetch(`${this.server}/auth/login`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
@@ -207,11 +277,11 @@ class Coordinator {
     if (!r.ok) throw new CoordinatorError('Login failed.', r.status, await errorDetail(r))
     const j = await r.json()
     if (!j.token) throw new CoordinatorError('Login response had no token.', r.status)
-    this._saveToken(j.token, remember)
+    this.token = j.token
     return j
   }
 
-  async register(username, email, password, remember = true) {
+  async register(username, email, password) {
     const r = await fetch(`${this.server}/auth/register`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, email, password }),
@@ -219,8 +289,12 @@ class Coordinator {
     if (!r.ok) throw new CoordinatorError('Registration failed.', r.status, await errorDetail(r))
     const j = await r.json()
     if (!j.token) throw new CoordinatorError('Registration response had no token.', r.status)
-    this._saveToken(j.token, remember)
+    this.token = j.token
     return j
+  }
+
+  keepSession(remember = true) {
+    if (this.token) saveSession(this.server, this.token, remember)
   }
 
   async me() {
@@ -229,6 +303,25 @@ class Coordinator {
     if (r.status === 401) return null
     if (!r.ok) throw new CoordinatorError('Session check failed.', r.status, await errorDetail(r))
     return r.json()
+  }
+
+  // Ends this session on its server (POST /auth/logout) and forgets the token in this browser
+  // first. A 401 means the server had ended it already. Resolves to false when it got no answer.
+  async logout() {
+    const token = this.token
+    this.token = null
+    if (!token) return true
+    forgetSession(token)
+    try {
+      const r = await fetch(`${this.server}/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      return r.ok || r.status === 401
+    } catch {
+      return false
+    }
   }
 
   async _sha256Hex(bytes) {
@@ -424,6 +517,7 @@ class Coordinator {
     }
     beat()
     hb.timer = setInterval(beat, interval)
+    this._taskChanged()
   }
 
   // Gives an assigned task back (/fl/task/release), so its pool can fill the seat instead of
@@ -449,6 +543,14 @@ class Coordinator {
     hb.stopped = true
     if (hb.timer) clearInterval(hb.timer)
     this._heartbeat = null
+    this._taskChanged()
+  }
+
+  // The heartbeat runs from the moment a task is assigned until the task ends.
+  get holdsTask() { return Boolean(this._heartbeat) }
+
+  _taskChanged() {
+    try { this.onTaskChange?.() } catch {}
   }
 
   async pollTask(opts = {}) {
@@ -831,5 +933,10 @@ window.CrowdGPTBrowserClient = {
   cohortPermutation: permutation,
   CLIENT_VERSION,
   DEFAULT_SERVER,
+  normalizeServer,
+  savedServer,
+  saveServer,
+  storedSession,
+  forgetSession,
 }
 }

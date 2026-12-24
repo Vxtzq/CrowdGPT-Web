@@ -342,6 +342,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let rowMax = scratch[0];
+  workgroupBarrier();
   var sum = 0.0;
   for (var i = tid; i < p.cols; i = i + 256u) { sum = sum + exp(logits[row * p.cols + i] - rowMax); }
   scratch[tid] = sum;

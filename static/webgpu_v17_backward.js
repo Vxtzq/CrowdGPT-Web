@@ -30,6 +30,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let inv = inverseSqrt(sh[0] / f32(p.dim) + p.eps);
+  workgroupBarrier();
   var dot = 0.0;
   for (var i = tid; i < p.dim; i = i + 256u) {
     dot = dot + gradY[base + i] * gamma[i] * x[base + i];
@@ -86,6 +87,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let nrm = sqrt(sh[0]);
+  workgroupBarrier();
   let inv = 1.0 / max(nrm, p.eps);
   var dot = 0.0;
   for (var i = tid; i < p.dim; i = i + 128u) { dot = dot + gradY[base + i] * x[base + i]; }
@@ -152,6 +154,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let rowMax = sh[0];
+  workgroupBarrier();
   var sum = 0.0;
   for (var i = tid; i < p.cols; i = i + 256u) { sum = sum + exp(logits[base + i] - rowMax); }
   sh[tid] = sum;
@@ -339,10 +342,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       }
     }
   }
+  storageBarrier();
   workgroupBarrier();
   if (tid < hd) {
     for (var r = 0u; r < hd; r = r + 1u) { scratch[dBase + tid * hd + r] = 0.0; }
   }
+  storageBarrier();
   workgroupBarrier();
 
   for (var cc = p.nChunks; cc > 0u; cc = cc - 1u) {
@@ -379,6 +384,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
       }
     }
+    storageBarrier();
     workgroupBarrier();
     for (var lti = clen; lti > 0u; lti = lti - 1u) {
       let lt = lti - 1u;
@@ -413,6 +419,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         sh3[col] = pred;
         out[outDvOff + qb + col] = bt * berr;
       }
+      storageBarrier();
       workgroupBarrier();
       if (tid == 0u) {
         var sumG = 0.0;
@@ -451,6 +458,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         out[outDqOff + qb + r] = dq;
         out[outDkOff + qb + r] = dk;
       }
+      storageBarrier();
       workgroupBarrier();
     }
   }
@@ -526,6 +534,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       }
     }
   }
+  storageBarrier();
   workgroupBarrier();
 
   for (var lti = clen; lti > 0u; lti = lti - 1u) {
@@ -561,6 +570,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       sh3[col] = pred;
       out[outDvOff + qb + col] = bt * berr;
     }
+    storageBarrier();
     workgroupBarrier();
     if (tid == 0u) {
       var sumG = 0.0;
@@ -599,6 +609,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       out[outDqOff + qb + r] = dq;
       out[outDkOff + qb + r] = dk;
     }
+    storageBarrier();
     workgroupBarrier();
   }
 }`,
@@ -670,6 +681,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       }
     }
   }
+  storageBarrier();
   workgroupBarrier();
 
   for (var cc = p.nChunks; cc > 0u; cc = cc - 1u) {
@@ -709,6 +721,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }
       }
     }
+    storageBarrier();
     workgroupBarrier();
     for (var lti = clen; lti > 0u; lti = lti - 1u) {
       let lt = lti - 1u;
@@ -743,6 +756,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         sh3[col] = pred;
         out[outDvOff + qb + col] = bt * berr;
       }
+      storageBarrier();
       workgroupBarrier();
       if (tid == 0u) {
         var sumG = 0.0;
@@ -781,6 +795,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         out[outDqOff + qb + r] = dq;
         out[outDkOff + qb + r] = dk;
       }
+      storageBarrier();
       workgroupBarrier();
     }
     if (tid < hd) {

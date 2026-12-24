@@ -33,7 +33,7 @@ const _convU32 = new Uint32Array(_convF32.buffer)
 function f32ToBf16Bits(value) {
   _convF32[0] = Number(value)
   const bits = _convU32[0]
-  if ((bits & 0x7f800000) === 0x7f800000) return ((bits >>> 16) & 0x007f) | (bits & 0x8000) | 0x7f80
+  if ((bits & 0x7f800000) === 0x7f800000) return ((bits >>> 16) | ((bits & 0x007fffff) ? 0x0040 : 0)) & 0xffff
   const rounding = 0x7fff + ((bits >>> 16) & 1)
   return ((bits + rounding) >>> 16) & 0xffff
 }
@@ -52,10 +52,23 @@ function f32ToF16Bits(value) {
     if ((mant >>> (shift - 1)) & 1) half += 1
     return sign | half
   }
-  if (exp >= 31) return sign | 0x7c00
+  if (exp >= 31) return sign | ((((x >>> 23) & 0xff) === 0xff && mant) ? 0x7e00 : 0x7c00)
   let half = (exp << 10) | (mant >>> 13)
   if ((mant >>> 12) & 1) half += 1
   return (sign | half) & 0xffff
+}
+
+// The coordinator bans the sender's whole subnet for a day when the SPK1 block or the Engram
+// rows hold NaN or Inf, and answers 400 to an SPK3 block that does. So a delta like that is
+// never sent. The desktop client refuses the same way.
+function nonFinite(where) {
+  return new Error(`Not sending this delta, it would hold NaN or Inf (${where}).`)
+}
+
+function checkFiniteBf16(u16, where) {
+  for (let j = 0; j < u16.length; j++) {
+    if ((u16[j] & 0x7f80) === 0x7f80) throw nonFinite(where)
+  }
 }
 
 function f16BitsToF32(bits) {
@@ -167,7 +180,11 @@ function writeSpk2Chunk(out, off, vals) {
     out[codeOff + (i >> 2)] = (codes[i] & 3) | ((codes[i + 1] & 3) << 2) | ((codes[i + 2] & 3) << 4) | ((codes[i + 3] & 3) << 6)
   }
   const centOff = codeOff + m / 4
-  for (let j = 0; j < 4; j++) dv.setUint16(centOff + j * 2, f32ToF16Bits(cents[j]), true)
+  for (let j = 0; j < 4; j++) {
+    const bits = f32ToF16Bits(cents[j])
+    if ((bits & 0x7c00) === 0x7c00) throw nonFinite('a 2-bit centroid')
+    dv.setUint16(centOff + j * 2, bits, true)
+  }
 }
 
 function selectTopK(values, frac = COORDINATOR_DELTA_FRAC, minEntries = 1) {
@@ -277,13 +294,15 @@ function buildSparseBaseBlock(paramDeltas, frac = COORDINATOR_DELTA_FRAC, minEnt
   return { block: encodeSparseBlock(pairs, offset), total: offset, pairs }
 }
 
-function selectEngramRows(rowMasses, maxFrac = 0.10, massFrac = 0.995) {
+// maxFrac caps the rows at a share of the whole table, like the desktop does. Only touched rows
+// have a mass here, so tableRows must be the table size, or the cap falls on the touched rows.
+function selectEngramRows(rowMasses, maxFrac = 0.10, massFrac = 0.995, tableRows = 0) {
   const n = rowMasses.length
   if (!n) return { indices: [], covered: 0, omitted: 0 }
   let total = 0
   for (let i = 0; i < n; i++) total += rowMasses[i]
   if (!Number.isFinite(total) || total <= 0) return { indices: [], covered: 0, omitted: 0 }
-  const maxRows = Math.max(1, Math.floor(n * Math.min(1, Math.max(0, maxFrac))))
+  const maxRows = Math.max(1, Math.floor(Math.max(n, Number(tableRows) || 0) * Math.min(1, Math.max(0, maxFrac))))
   const target = total * Math.min(1, Math.max(0, massFrac))
   const order = Array.from({ length: n }, (_, i) => i)
   order.sort((a, b) => rowMasses[b] - rowMasses[a] || a - b)
@@ -354,9 +373,10 @@ function encodeEngramDelta(entries, dim, opts = {}) {
     const vals = rows[i][1]
     let m = 0
     for (let d = 0; d < dim; d++) m += Math.abs(vals[d])
+    if (!Number.isFinite(m)) throw nonFinite(`Engram row ${rows[i][0]}`)
     masses[i] = m
   }
-  const sel = selectEngramRows(masses, opts.maxFrac ?? 0.10, opts.massFrac ?? 0.995)
+  const sel = selectEngramRows(masses, opts.maxFrac ?? 0.10, opts.massFrac ?? 0.995, opts.tableRows)
   if (!sel.indices.length) {
     return { indices: new Uint32Array(0), rowBytes: engramQ4RowBytes(dim), data: new Uint8Array(0), covered: 0 }
   }
@@ -601,6 +621,7 @@ async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
       const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
       const baseU16 = new Uint16Array(baseBytes.buffer, baseBytes.byteOffset, n)
       const curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+      checkFiniteBf16(curU16, param.name)
       const globalStart = param.offset + offset
       let col = offset % dimWte
       for (let j = 0; j < n; j++) {
@@ -671,6 +692,7 @@ async function computeSpk3Delta(kernels, weights, baseUrl, opts = {}) {
       const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
       const baseU16 = new Uint16Array(baseBytes.buffer, baseBytes.byteOffset, n)
       const curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+      checkFiniteBf16(curU16, param.name)
       let col = offset % dimWte
       for (let j = 0; j < n; j++) {
         let delta = bf16Lut[curU16[j]] - bf16Lut[baseU16[j]]
@@ -748,7 +770,7 @@ async function buildDeltaBundle(kernels, weights, optimizer, meta, opts = {}) {
   const engramStore = weights.engram || null
   const engram = engramStore && optimizer?.baseEngramRows?.size
     ? await computeEngramDelta(kernels, engramStore, optimizer.baseEngramRows, cfgEngDim, {
-        maxFrac: opts.engramMaxFrac, massFrac: opts.engramMassFrac,
+        maxFrac: opts.engramMaxFrac, massFrac: opts.engramMassFrac, tableRows: Number(cfg.engramBuckets || 0),
       })
     : { indices: new Uint32Array(0), rowBytes: engramQ4RowBytes(cfgEngDim), data: new Uint8Array(0), covered: 0 }
   const steps = Number(opts.steps || 0)

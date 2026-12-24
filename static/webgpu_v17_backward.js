@@ -1000,10 +1000,11 @@ if (K && !K.prototype._v17BackwardPatched) {
     const u32 = new Uint32Array(8)
     u32[0] = batch; u32[1] = seq; u32[2] = nh; u32[3] = hd
     u32[4] = inner; u32[5] = chunk; u32[6] = nChunks
+    const run = await this._prepareRun('v17_delta_b_chunk', [p, qn, kn, v, decPack, dO, scratch, outOwner, cachedCkpts])
     for (let ci = nChunks - 1; ci >= 0; ci--) {
       u32[7] = ci
       this.device.queue.writeBuffer(p, 0, u32)
-      await this._run('v17_delta_b_chunk', [p, qn, kn, v, decPack, dO, scratch, outOwner, cachedCkpts], [heads])
+      this._submitPrepared(run, [heads])
     }
     p.destroy()
     return { dq, dk, dv, dalpha, dbeta, owners: [scratch, outOwner, decPack] }

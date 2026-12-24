@@ -704,10 +704,11 @@ if (K && !K.prototype._v17Patched) {
     const u32 = new Uint32Array(12)
     u32[0] = batch; u32[1] = seq; u32[2] = nh; u32[3] = hd
     u32[4] = inner; u32[5] = decStride; u32[6] = chunk; u32[7] = capture ? 1 : 0
+    const run = await this._prepareRun('v17_delta_f_chunk', [p, qn, kn, v, decPack, state, out, ckptOut])
     for (let ci = 0; ci < nChunks; ci++) {
       u32[8] = ci
       this.device.queue.writeBuffer(p, 0, u32)
-      await this._run('v17_delta_f_chunk', [p, qn, kn, v, decPack, state, out, ckptOut], [batch * nh, 1, 1])
+      this._submitPrepared(run, [batch * nh, 1, 1])
     }
     p.destroy()
     state.destroy()

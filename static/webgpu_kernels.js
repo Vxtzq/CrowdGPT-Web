@@ -1492,7 +1492,7 @@ class Kernels {
     return buffer
   }
 
-  async _run(name, entries, count) {
+  async _prepareRun(name, entries) {
     const pipeline = await this._pipeline(name)
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
@@ -1502,13 +1502,21 @@ class Kernels {
         return { binding, resource }
       }),
     })
+    return { pipeline, bindGroup }
+  }
+
+  _submitPrepared(run, count) {
     const encoder = this.device.createCommandEncoder()
     const pass = encoder.beginComputePass()
-    pass.setPipeline(pipeline)
-    pass.setBindGroup(0, bindGroup)
+    pass.setPipeline(run.pipeline)
+    pass.setBindGroup(0, run.bindGroup)
     pass.dispatchWorkgroups(count[0], count[1] || 1, count[2] || 1)
     pass.end()
     this.device.queue.submit([encoder.finish()])
+  }
+
+  async _run(name, entries, count) {
+    this._submitPrepared(await this._prepareRun(name, entries), count)
   }
 
   async readInto(buffer, out) {

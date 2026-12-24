@@ -918,16 +918,38 @@ window.CrowdGPTBrowserTrainer = {
   },
   update(snapshot = {}) {
     const fields = ['status', 'step', 'totalSteps', 'elapsed', 'tps', 'loss', 'vram', 'vramTotal', 'tokens', 'precision', 'predictions', 'prompt', 'adapter', 'backendName']
+    let metricsChanged = false
+    let predictionsChanged = false
+    let pointsChanged = false
     for (const k of fields) {
       if (snapshot[k] === undefined) continue
-      if (k === 'predictions') state.predictions = snapshot[k]
-      else if (k === 'status') setStatus(snapshot[k])
-      else state[k] = snapshot[k]
+      if (k === 'predictions') {
+        state.predictions = snapshot[k]
+        predictionsChanged = true
+      } else if (k === 'prompt') {
+        state.prompt = snapshot[k]
+        predictionsChanged = true
+      } else if (k === 'status') {
+        setStatus(snapshot[k])
+        metricsChanged = true
+      } else {
+        if (k === 'totalSteps' && state.totalSteps !== snapshot[k]) pointsChanged = true
+        state[k] = snapshot[k]
+        metricsChanged = true
+      }
     }
-    if (Array.isArray(snapshot.points)) state.points = snapshot.points
-    else if (snapshot.step !== undefined && snapshot.loss !== undefined) {
+    if (Array.isArray(snapshot.points)) {
+      const prev = state.points
+      const next = snapshot.points
+      const a = prev[prev.length - 1], b = next[next.length - 1]
+      if (prev !== next && (prev.length !== next.length || a?.step !== b?.step || a?.loss !== b?.loss)) {
+        pointsChanged = true
+      }
+      state.points = next
+    } else if (snapshot.step !== undefined && snapshot.loss !== undefined) {
       state.points = state.points.filter(p => p.step < state.step)
       if (state.step > 0) state.points.push({ step: state.step, loss: snapshot.loss })
+      pointsChanged = true
     }
     if (snapshot.log) {
       log(snapshot.log)
@@ -936,7 +958,9 @@ window.CrowdGPTBrowserTrainer = {
         if (note) note.textContent = snapshot.log
       }
     }
-    render()
+    if (metricsChanged) renderMetrics()
+    if (predictionsChanged) renderPredictions()
+    if (pointsChanged) renderChart()
   },
   state,
 }

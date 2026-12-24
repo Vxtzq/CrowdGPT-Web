@@ -1,9 +1,35 @@
-/* AdamW for the browser trainer: fp32 moments, packed bf16 weights, sparse engram rows. */
+/* AdamW for the browser trainer:
+   - Small control tensors (numel <= 6144, matching SPK3's 124 protected v1.7 control
+     tensors: norms, loop FiLM/embeddings/alphas, v_res_alpha, DeltaNet alpha/beta
+     biases, engram.gate) keep true fp32 master weights, fp32 gradients and fp32
+     AdamW moments (~2.4 MB VRAM total), synced back to bf16 after each step.
+   - Large weight matrices keep packed bf16 weights & moments with deterministic,
+     cohort-seed-keyed stochastic rounding so small updates at lr=4e-4 never freeze
+     against bf16 ULP while staying bit-identical across peers in the same cohort.
+   - Sparse Engram rows keep fp32 moments and stochastic-rounded bf16 weights. */
 {
+const CONTROL_MAX_ELEMS = 6144
+
+function hashNameSeed(baseSeed, name, step) {
+  let h = (2166136261 ^ (baseSeed >>> 0)) >>> 0
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i)
+    h = Math.imul(h, 16777619) >>> 0
+  }
+  h ^= Math.imul((step >>> 0) + 1, 0x9E3779B9) >>> 0
+  h ^= h >>> 16
+  h = Math.imul(h, 0x7feb352d) >>> 0
+  h ^= h >>> 15
+  h = Math.imul(h, 0x846ca68b) >>> 0
+  return (h ^ (h >>> 16)) >>> 0
+}
+
 async function createOptimizer(kernels, weights, opts = {}) {
   const modelStore = weights.model || weights
   const engramStore = weights.engram || null
   const denseState = new Map()
+  const controlMasters = new Map()
+  if (!modelStore._fp32Masters) modelStore._fp32Masters = controlMasters
   const densePools = []
   let denseLayout = null
   const MOMENT_ALIGN = 256
@@ -19,6 +45,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
     const offsets = new Map()
     let seg = null, off = 0
     for (const [name, grad] of Object.entries(grads)) {
+      if (grad.length <= CONTROL_MAX_ELEMS) continue
       const bytes = Math.max(4, Math.ceil(grad.length / 2) * 4)
       off = Math.ceil(off / MOMENT_ALIGN) * MOMENT_ALIGN
       if (!seg || off + bytes > cap) {
@@ -53,7 +80,11 @@ async function createOptimizer(kernels, weights, opts = {}) {
     const groups = 64
     const out = kernels.empty([Math.max(1, entries.length * groups)])
     for (let k = 0; k < entries.length; k++) {
-      await kernels.sumSquaresBf16(entries[k], entries[k].length, out, k * groups, groups)
+      if (entries[k]._f32) {
+        await kernels.sumSquaresF32(entries[k], entries[k].length, out, k * groups, groups)
+      } else {
+        await kernels.sumSquaresBf16(entries[k], entries[k].length, out, k * groups, groups)
+      }
     }
     const parts = await out.read()
     out.destroy()
@@ -71,6 +102,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
     const dim = cfg.dim
     const engDim = Number(cfg.engramDim || cfg.dim)
     const desktop = Boolean(stepOpts.desktop)
+    const srBaseSeed = Number(stepOpts.seed ?? opts.seed ?? 0) >>> 0
     const rowScale = desktop ? Number(stepOpts.gradScale ?? 1) : 1
     let gradScale = rowScale
     let norm = null
@@ -129,26 +161,45 @@ async function createOptimizer(kernels, weights, opts = {}) {
     for (const [name, grad] of Object.entries(grads)) {
       const weight = modelStore.viewModel(name)
       if (weight.length !== grad.length) throw new Error(`gradient/weight size mismatch for ${name}`)
+      const isControl = weight.length <= CONTROL_MAX_ELEMS
       let st = denseState.get(name)
       if (!st) {
-        const loc = denseLayout?.offsets.get(name)
-        if (loc) {
-          const seg = denseLayout.segs[loc.seg]
-          const GpuTensor = window.CrowdGPTWebGPUKernels?.GpuTensor
-          const view = buf => {
-            const t = new GpuTensor(kernels, buf, grad.shape, loc.off)
-            t.destroy = () => {}
-            return t
-          }
-          st = { m: view(seg.m), v: view(seg.v), pooled: true }
+        if (isControl) {
+          const wF32 = await kernels.unpackBf16(weight, weight.length)
+          wF32.shape = [...weight.shape]
+          wF32._owner = 'optimizer'
+          st = { wF32, m: kernels.empty(grad.shape), v: kernels.empty(grad.shape), f32: true }
+          controlMasters.set(name, wF32)
         } else {
-          st = { m: kernels.emptyBf16(grad.shape), v: kernels.emptyBf16(grad.shape) }
+          const loc = denseLayout?.offsets.get(name)
+          if (loc) {
+            const seg = denseLayout.segs[loc.seg]
+            const GpuTensor = window.CrowdGPTWebGPUKernels?.GpuTensor
+            const view = buf => {
+              const t = new GpuTensor(kernels, buf, grad.shape, loc.off)
+              t.destroy = () => {}
+              return t
+            }
+            st = { m: view(seg.m), v: view(seg.v), pooled: true }
+          } else {
+            st = { m: kernels.emptyBf16(grad.shape), v: kernels.emptyBf16(grad.shape) }
+          }
         }
         denseState.set(name, st)
       }
-      await kernels.adamwBf16(weight, grad, st.m, st.v, desktop
-        ? { ...hyper, weightDecay: decays(name) ? 0.01 : 0, gradScale }
-        : hyper)
+      if (st.f32) {
+        const gradF32 = grad._f32 ? grad : await kernels.unpackBf16(grad, grad.length)
+        await kernels.adamw(st.wF32, gradF32, st.m, st.v, desktop
+          ? { ...hyper, weightDecay: decays(name) ? 0.01 : 0, gradScale }
+          : { ...hyper, gradScale })
+        if (gradF32 !== grad) gradF32.destroy()
+        await kernels.packF32IntoBf16(st.wF32, weight)
+      } else {
+        const srOpts = { stochasticRounding: true, srSeed: hashNameSeed(srBaseSeed, name, stepCount) }
+        await kernels.adamwBf16(weight, grad, st.m, st.v, desktop
+          ? { ...hyper, weightDecay: decays(name) ? 0.01 : 0, gradScale, ...srOpts }
+          : { ...hyper, ...srOpts })
+      }
       gradIndex += 1
       if (stepOpts.yield && (gradIndex & 15) === 0) {
         await kernels.device.queue.onSubmittedWorkDone()
@@ -185,8 +236,9 @@ async function createOptimizer(kernels, weights, opts = {}) {
       const gradTensor = kernels.tensor(gradsArr, [rowIds.length, engDim])
       const mTensor = kernels.tensor(mArr, [rowIds.length, engDim])
       const vTensor = kernels.tensor(vArr, [rowIds.length, engDim])
+      const engSr = { stochasticRounding: true, srSeed: hashNameSeed(srBaseSeed, 'engram.table', stepCount) }
       await kernels.adamwBf16Sparse(table, idTensor, gradTensor, mTensor, vTensor, rowIds.length, engDim,
-        desktop ? { ...hyper, beta2: 0.999, weightDecay: 0 } : hyper)
+        desktop ? { ...hyper, beta2: 0.999, weightDecay: 0, ...engSr } : { ...hyper, ...engSr })
       const newM = await mTensor.read()
       const newV = await vTensor.read()
       for (let r = 0; r < rowIds.length; r++) {
@@ -210,6 +262,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
 
   function destroy() {
     for (const st of denseState.values()) {
+      if (st.f32) { try { st.wF32?.destroy?.() } catch {} }
       if (st.pooled) continue
       try { st.m?.destroy?.() } catch {}
       try { st.v?.destroy?.() } catch {}
@@ -218,6 +271,8 @@ async function createOptimizer(kernels, weights, opts = {}) {
     densePools.length = 0
     denseLayout = null
     denseState.clear()
+    controlMasters.clear()
+    if (modelStore._fp32Masters === controlMasters) delete modelStore._fp32Masters
     engramState.clear()
     baseEngramRows.clear()
   }
@@ -227,6 +282,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
     destroy,
     get stepCount() { return stepCount },
     denseState,
+    controlMasters,
     engramState,
     baseEngramRows,
   }

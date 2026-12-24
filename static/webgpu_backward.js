@@ -70,8 +70,10 @@ async function backward(kernels, weights, cache, opts = {}) {
   let succeeded = false
   let scratch = null
 
+  const CONTROL_MAX_ELEMS = 6144
   async function storeGrad(name, tensor) {
-    if (!bf16Grads) {
+    if (!bf16Grads || tensor.length <= CONTROL_MAX_ELEMS) {
+      tensor._f32 = true
       grads[name] = tensor
       return tensor
     }

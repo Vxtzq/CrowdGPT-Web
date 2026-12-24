@@ -728,6 +728,8 @@ function rawF32(kernels, store, name, length) {
   return null
 }
 async function readBf16Values(kernels, store, name, shape) {
+  const master = store?._fp32Masters?.get(name)
+  if (master) return master.read()
   const view = store.viewModel(name)
   const len = shape.reduce((a, b) => a * b, 1)
   const f32 = await kernels.unpackBf16(view, len)
@@ -736,6 +738,8 @@ async function readBf16Values(kernels, store, name, shape) {
   return arr
 }
 async function vecF32(kernels, store, name, length) {
+  const master = store?._fp32Masters?.get(name)
+  if (master) return master
   const F = window.CrowdGPTWebGPUForward
   if (F && typeof F.normF32 === 'function') return F.normF32(kernels, store, name, length)
   let m = normCpuCache.get(store)

@@ -329,7 +329,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   if (tid + 1792u < p.cols) { out[base + tid + 1792u] = e7 * inv; }
 }`,
   adamw: `
-struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32 };
+struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, gscale: f32, pad0: u32, pad1: u32, pad2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> w: array<f32>;
 @group(0) @binding(2) var<storage, read> g: array<f32>;
@@ -339,7 +339,7 @@ struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1:
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = id.x;
   if (i >= p.n) { return; }
-  let grad = g[i];
+  let grad = g[i] * p.gscale;
   let mm = p.beta1 * m[i] + (1.0 - p.beta1) * grad;
   let vv = p.beta2 * v[i] + (1.0 - p.beta2) * grad * grad;
   m[i] = mm;
@@ -1138,7 +1138,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   dst[at] = dst[at] + values[i];
 }`,
   adamw_bf16: `
-struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, gscale: f32, pad0: u32, pad1: u32, pad2: u32 };
+struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, gscale: f32, seed: u32, useSr: u32, pad2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> weights: array<u32>;
 @group(0) @binding(2) var<storage, read> grad: array<u32>;
@@ -1146,11 +1146,30 @@ struct Params { n: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1:
 @group(0) @binding(4) var<storage, read_write> v: array<u32>;
 fn bf16_low(word: u32) -> f32 { return bitcast<f32>(word << 16u); }
 fn bf16_high(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
+fn hash_u32(v0: u32) -> u32 {
+  var v = v0;
+  v = (v ^ (v >> 16u)) * 0x7feb352du;
+  v = (v ^ (v >> 15u)) * 0x846ca68bu;
+  return v ^ (v >> 16u);
+}
 fn pack_bf16(x: f32) -> u32 {
   let b = bitcast<u32>(x);
   if ((b & 0x7F800000u) == 0x7F800000u) { return (b >> 16u) & 0xFFFFu; }
   let rounding = 0x7FFFu + ((b >> 16u) & 1u);
   return ((b + rounding) >> 16u) & 0xFFFFu;
+}
+fn pack_bf16_sr(x: f32, rng: u32) -> u32 {
+  let b = bitcast<u32>(x);
+  if ((b & 0x7F800000u) == 0x7F800000u) { return (b >> 16u) & 0xFFFFu; }
+  let mag = b & 0x7FFFFFFFu;
+  if (mag == 0u) { return (b >> 16u) & 0xFFFFu; }
+  let rounded = mag + (rng & 0xFFFFu);
+  if ((rounded & 0x7F800000u) == 0x7F800000u) { return ((b & 0x80000000u) >> 16u) | 0x7F7Fu; }
+  return ((b & 0x80000000u) | rounded) >> 16u;
+}
+fn pack_bf16_mode(x: f32, rng: u32, useSr: u32) -> u32 {
+  if (useSr != 0u) { return pack_bf16_sr(x, rng); }
+  return pack_bf16(x);
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
@@ -1163,27 +1182,56 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
   var mWord = m[wordIdx];
   var vWord = v[wordIdx];
   var word = weights[wordIdx];
+  let baseRng = p.seed ^ (wordIdx * 0x9E3779B9u);
   if (i0 < p.n) {
     let g = bf16_low(gWord) * p.gscale;
     let mm = p.beta1 * bf16_low(mWord) + (1.0 - p.beta1) * g;
-    let vv = p.beta2 * bf16_low(vWord) + (1.0 - p.beta2) * g * g;
-    mWord = (mWord & 0xFFFF0000u) | pack_bf16(mm);
-    vWord = (vWord & 0xFFFF0000u) | pack_bf16(vv);
+    let vv = max(0.0, p.beta2 * bf16_low(vWord) + (1.0 - p.beta2) * g * g);
+    mWord = (mWord & 0xFFFF0000u) | pack_bf16_mode(mm, hash_u32(baseRng ^ 0x11111111u), p.useSr);
+    vWord = (vWord & 0xFFFF0000u) | pack_bf16_mode(vv, hash_u32(baseRng ^ 0x22222222u), p.useSr);
     let w = bf16_low(word) * (1.0 - p.lr * p.wd) - p.lr * (mm / p.bc1) / (sqrt(vv / p.bc2) + p.eps);
-    word = (word & 0xFFFF0000u) | pack_bf16(w);
+    word = (word & 0xFFFF0000u) | pack_bf16_mode(w, hash_u32(baseRng ^ 0x33333333u), p.useSr);
   }
   if (i1 < p.n) {
     let g = bf16_high(gWord) * p.gscale;
     let mm = p.beta1 * bf16_high(mWord) + (1.0 - p.beta1) * g;
-    let vv = p.beta2 * bf16_high(vWord) + (1.0 - p.beta2) * g * g;
-    mWord = (mWord & 0x0000FFFFu) | (pack_bf16(mm) << 16u);
-    vWord = (vWord & 0x0000FFFFu) | (pack_bf16(vv) << 16u);
+    let vv = max(0.0, p.beta2 * bf16_high(vWord) + (1.0 - p.beta2) * g * g);
+    mWord = (mWord & 0x0000FFFFu) | (pack_bf16_mode(mm, hash_u32(baseRng ^ 0x44444444u), p.useSr) << 16u);
+    vWord = (vWord & 0x0000FFFFu) | (pack_bf16_mode(vv, hash_u32(baseRng ^ 0x55555555u), p.useSr) << 16u);
     let w = bf16_high(word) * (1.0 - p.lr * p.wd) - p.lr * (mm / p.bc1) / (sqrt(vv / p.bc2) + p.eps);
-    word = (word & 0x0000FFFFu) | (pack_bf16(w) << 16u);
+    word = (word & 0x0000FFFFu) | (pack_bf16_mode(w, hash_u32(baseRng ^ 0x66666666u), p.useSr) << 16u);
   }
   m[wordIdx] = mWord;
   v[wordIdx] = vWord;
   weights[wordIdx] = word;
+}`,
+  sumsq_f32: `
+struct Params { n: u32, outIndex: u32, pad0: u32, pad1: u32 };
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+var<workgroup> part: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+  let stride = nw.x * 256u;
+  var acc = 0.0;
+  var i = wid.x * 256u + lid.x;
+  loop {
+    if (i >= p.n) { break; }
+    let v = src[i];
+    acc = acc + v * v;
+    i = i + stride;
+  }
+  part[lid.x] = acc;
+  workgroupBarrier();
+  var s = 128u;
+  loop {
+    if (s == 0u) { break; }
+    if (lid.x < s) { part[lid.x] = part[lid.x] + part[lid.x + s]; }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  if (lid.x == 0u) { out[p.outIndex + wid.x] = part[0]; }
 }`,
   sumsq_bf16: `
 struct Params { n: u32, outIndex: u32, pad0: u32, pad1: u32 };
@@ -1293,7 +1341,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   dst[wordIdx] = pack_bf16(v0) | (pack_bf16(v1) << 16u);
 }`,
   adamw_bf16_sparse: `
-struct Params { rows: u32, dim: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, pad0: u32, pad1: u32, pad2: u32 };
+struct Params { rows: u32, dim: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, seed: u32, useSr: u32, pad2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> weights: array<u32>;
 @group(0) @binding(2) var<storage, read> indices: array<u32>;
@@ -1302,11 +1350,30 @@ struct Params { rows: u32, dim: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, 
 @group(0) @binding(5) var<storage, read_write> v: array<f32>;
 fn bf16_low(word: u32) -> f32 { return bitcast<f32>(word << 16u); }
 fn bf16_high(word: u32) -> f32 { return bitcast<f32>(word & 0xFFFF0000u); }
+fn hash_u32(v0: u32) -> u32 {
+  var v = v0;
+  v = (v ^ (v >> 16u)) * 0x7feb352du;
+  v = (v ^ (v >> 15u)) * 0x846ca68bu;
+  return v ^ (v >> 16u);
+}
 fn pack_bf16(x: f32) -> u32 {
   let b = bitcast<u32>(x);
   if ((b & 0x7F800000u) == 0x7F800000u) { return (b >> 16u) & 0xFFFFu; }
   let rounding = 0x7FFFu + ((b >> 16u) & 1u);
   return ((b + rounding) >> 16u) & 0xFFFFu;
+}
+fn pack_bf16_sr(x: f32, rng: u32) -> u32 {
+  let b = bitcast<u32>(x);
+  if ((b & 0x7F800000u) == 0x7F800000u) { return (b >> 16u) & 0xFFFFu; }
+  let mag = b & 0x7FFFFFFFu;
+  if (mag == 0u) { return (b >> 16u) & 0xFFFFu; }
+  let rounded = mag + (rng & 0xFFFFu);
+  if ((rounded & 0x7F800000u) == 0x7F800000u) { return ((b & 0x80000000u) >> 16u) | 0x7F7Fu; }
+  return ((b & 0x80000000u) | rounded) >> 16u;
+}
+fn pack_bf16_mode(x: f32, rng: u32, useSr: u32) -> u32 {
+  if (useSr != 0u) { return pack_bf16_sr(x, rng); }
+  return pack_bf16(x);
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -1330,8 +1397,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   m[slot * p.dim + d + 1u] = mm1;
   v[slot * p.dim + d + 1u] = vv1;
   let w1 = bf16_high(word) * (1.0 - p.lr * p.wd) - p.lr * (mm1 / p.bc1) / (sqrt(vv1 / p.bc2) + p.eps);
-  word = (word & 0xFFFF0000u) | pack_bf16(w0);
-  word = (word & 0x0000FFFFu) | (pack_bf16(w1) << 16u);
+  let baseRng = p.seed ^ (wordIdx * 0x9E3779B9u);
+  word = (word & 0xFFFF0000u) | pack_bf16_mode(w0, hash_u32(baseRng ^ 0x33333333u), p.useSr);
+  word = (word & 0x0000FFFFu) | (pack_bf16_mode(w1, hash_u32(baseRng ^ 0x66666666u), p.useSr) << 16u);
   weights[wordIdx] = word;
 }`,
 }
@@ -1644,7 +1712,8 @@ class Kernels {
       [16, 'f32', eps], [20, 'f32', wd],
       [24, 'f32', 1 - Math.pow(beta1, step)],
       [28, 'f32', 1 - Math.pow(beta2, step)],
-    ], 32)
+      [32, 'f32', opts.gradScale ?? 1],
+    ], 48)
     await this._run('adamw', [p, weight, grad, first, second], this._linearGroups(weight.length))
     p.destroy()
   }
@@ -1866,6 +1935,12 @@ class Kernels {
     return out
   }
 
+  async packF32IntoBf16(src, dst) {
+    const p = this._uniform([[0, 'u32', src.length]], 8)
+    await this._run('pack_f32_to_bf16', [p, src, dst], this._linearGroups(Math.ceil(src.length / 2)))
+    p.destroy()
+  }
+
   async adamwBf16(weight, grad, first, second, opts = {}) {
     const lr = opts.lr ?? 1e-4
     const beta1 = opts.beta1 ?? 0.9
@@ -1873,6 +1948,8 @@ class Kernels {
     const eps = opts.eps ?? 1e-8
     const wd = opts.weightDecay ?? 0.01
     const step = Math.max(1, Number(opts.step || 1))
+    const useSr = opts.stochasticRounding ? 1 : 0
+    const srSeed = Number(opts.srSeed || 0) >>> 0
     const p = this._uniform([
       [0, 'u32', weight.length],
       [4, 'f32', lr], [8, 'f32', beta1], [12, 'f32', beta2],
@@ -1880,8 +1957,17 @@ class Kernels {
       [24, 'f32', 1 - Math.pow(beta1, step)],
       [28, 'f32', 1 - Math.pow(beta2, step)],
       [32, 'f32', opts.gradScale ?? 1],
+      [36, 'u32', srSeed],
+      [40, 'u32', useSr],
     ], 48)
     await this._run('adamw_bf16', [p, weight, grad, first, second], this._linearGroups(Math.ceil(weight.length / 2)))
+    p.destroy()
+  }
+
+  // Sum of squares of an f32 tensor, written as `groups` partial sums at out[outIndex..].
+  async sumSquaresF32(src, n, out, outIndex, groups = 64) {
+    const p = this._uniform([[0, 'u32', n], [4, 'u32', outIndex]], 16)
+    await this._run('sumsq_f32', [p, src, out], [groups, 1, 1])
     p.destroy()
   }
 
@@ -1907,12 +1993,16 @@ class Kernels {
     const eps = opts.eps ?? 1e-8
     const wd = opts.weightDecay ?? 0.01
     const step = Math.max(1, Number(opts.step || 1))
+    const useSr = opts.stochasticRounding ? 1 : 0
+    const srSeed = Number(opts.srSeed || 0) >>> 0
     const p = this._uniform([
       [0, 'u32', rows], [4, 'u32', dim],
       [8, 'f32', lr], [12, 'f32', beta1], [16, 'f32', beta2],
       [20, 'f32', eps], [24, 'f32', wd],
       [28, 'f32', 1 - Math.pow(beta1, step)],
       [32, 'f32', 1 - Math.pow(beta2, step)],
+      [36, 'u32', srSeed],
+      [40, 'u32', useSr],
     ], 48)
     const pairs = rows * (dim / 2)
     await this._run('adamw_bf16_sparse', [p, weightTable, indices, grad, first, second], this._linearGroups(pairs))

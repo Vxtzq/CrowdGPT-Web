@@ -1106,19 +1106,22 @@ async function backward(kernels, weights, cache, opts = {}) {
     if (cache.loop_xprev) cache.loop_xprev = cache.loop_xprev.map(x => x === t ? null : x)
     try { if (!t._owner) t.destroy() } catch {}
   }
+  const CONTROL_MAX_ELEMS = 6144
   async function storeGrad(name, tensor) {
     if (!tensor) return null
-    if (!bf16Grads) {
+    if (!bf16Grads || tensor.length <= CONTROL_MAX_ELEMS) {
       if (grads[name]) {
         const sum = await kernels.add(tensor, grads[name])
         destroyUntracked(tensor)
         destroyUntracked(grads[name])
         sum._keep = true
+        sum._f32 = true
         grads[name] = sum
         return sum
       }
       temps.delete(tensor)
       tensor._keep = true
+      tensor._f32 = true
       grads[name] = tensor
       return tensor
     }

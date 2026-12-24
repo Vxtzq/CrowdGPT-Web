@@ -172,7 +172,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       lossTotal += f.loss
       if (!desktop) {
         phaseLog('Backward pass done; updating weights.')
-        await opt.step(b.grads, b.wteRows, b.engramRows, { config, lr, yield: yieldUi })
+        await opt.step(b.grads, b.wteRows, b.engramRows, {
+          config, lr, yield: yieldUi, seed: Number(cc.targetSeed ?? meta?.seed ?? 0) >>> 0,
+        })
       }
       if (myGeneration !== generation) return { cancelled: true }
     }
@@ -184,6 +186,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         const res = await opt.step(acc.grads, acc.wteRows, acc.engramRows, {
           config, lr, yield: yieldUi, desktop: true, clipNorm: 1, lrScale,
           gradScale: 1 / (rows.length * state.windowMicro),
+          seed: Number(cc.targetSeed ?? meta?.seed ?? 0) >>> 0,
         })
         acc = null
         state.windowMicro = 0

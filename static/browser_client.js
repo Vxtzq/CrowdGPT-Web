@@ -596,10 +596,85 @@ async function downloadDataset(md, opts = {}) {
   }
 }
 
+const WEIGHTS_CACHE = 'crowdgpt-weights-v1'
+const WEIGHT_ATTEMPTS = 4
+
+// SHA-256 fed chunk by chunk. crypto.subtle only hashes a whole buffer, and a weight file is
+// too big to hold in memory just for that.
+const SHA256_K = new Int32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+])
+
+class Sha256 {
+  constructor() {
+    this.h = new Int32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19])
+    this.w = new Int32Array(64)
+    this.tail = new Uint8Array(64)
+    this.tailLen = 0
+    this.bytes = 0
+  }
+  _block(b, o) {
+    const w = this.w, h = this.h, K = SHA256_K
+    for (let i = 0; i < 16; i++, o += 4) w[i] = (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15], y = w[i - 2]
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10)
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0
+    }
+    let a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7]
+    for (let i = 0; i < 64; i++) {
+      const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))
+      const t1 = (k + s1 + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0
+      const s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))
+      const t2 = (s0 + ((a & bb) ^ (a & c) ^ (bb & c))) | 0
+      k = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0
+    }
+    h[0] = (h[0] + a) | 0; h[1] = (h[1] + bb) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0
+    h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + k) | 0
+  }
+  update(data) {
+    let o = 0
+    this.bytes += data.length
+    if (this.tailLen) {
+      o = Math.min(64 - this.tailLen, data.length)
+      this.tail.set(data.subarray(0, o), this.tailLen)
+      this.tailLen += o
+      if (this.tailLen < 64) return
+      this._block(this.tail, 0)
+      this.tailLen = 0
+    }
+    for (; o + 64 <= data.length; o += 64) this._block(data, o)
+    if (o < data.length) { this.tail.set(data.subarray(o), 0); this.tailLen = data.length - o }
+  }
+  hex() {
+    const bits = this.bytes * 8
+    const pad = new Uint8Array((this.tailLen < 56 ? 56 : 120) - this.tailLen + 8)
+    pad[0] = 0x80
+    const dv = new DataView(pad.buffer)
+    dv.setUint32(pad.length - 8, Math.floor(bits / 4294967296))
+    dv.setUint32(pad.length - 4, bits % 4294967296)
+    this.update(pad)
+    return Array.from(this.h, x => (x >>> 0).toString(16).padStart(8, '0')).join('')
+  }
+}
+
 function weightUrls(md) {
   const w = md.weights || {}
+  // The browser can only read weights from Hugging Face. Without a revision there the coordinator
+  // sends source 'coordinator', and resolve/main would be the wrong base for this task.
+  if (w.source !== 'huggingface' || !w.revision) {
+    throw new Error('This task needs weights that are not on Hugging Face yet. Try again in a few minutes.')
+  }
   const repo = w.repo || (String(md.modelVersion || '').toLowerCase() === 'v1.7' ? 'CrowdGPT/Crowd-v1.7' : 'Vxtzq/Crowd-v1.6')
-  const rev = w.revision || 'main'
+  const rev = w.revision
   const files = w.files || {}
   const out = []
   for (const role of ['model', 'engram']) {
@@ -612,41 +687,111 @@ function weightUrls(md) {
   return out
 }
 
+// Only a file that passed its check gets stored (see fetchIntoCache), and these headers say what
+// it was checked against.
+function cachedWeightsOk(response, item) {
+  const size = Number(response.headers.get('x-crowdgpt-size') || -1)
+  if (size < 0 || (item.size && size !== item.size)) return false
+  return !item.sha256 || response.headers.get('x-crowdgpt-sha256') === item.sha256
+}
+
+// Each Hugging Face upload is a new revision, so files of other revisions would only fill the disk.
+async function pruneWeightCache(cache, list) {
+  const keep = new Set(list.map(f => f.url))
+  try {
+    for (const req of await cache.keys()) if (!keep.has(req.url)) await cache.delete(req)
+  } catch {}
+}
+
+// Streams one file into the cache, checking its size and SHA-256 on the way. The check runs
+// before the last bytes reach the cache, so a file that fails it is never stored. Returns false
+// when the browser cannot store the file, so the trainer reads it from the network instead.
+async function fetchIntoCache(cache, item, onBytes, signal) {
+  let lastErr = null
+  for (let attempt = 0; attempt < WEIGHT_ATTEMPTS; attempt++) {
+    if (attempt) await sleep(2000 * 2 ** (attempt - 1), signal)
+    let r
+    try { r = await fetch(item.url, { signal }) } catch (e) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (e.name === 'AbortError') throw e
+      lastErr = e
+      continue
+    }
+    if (!r.ok) {
+      lastErr = new Error(`${item.role} weights HTTP ${r.status}`)
+      if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) throw lastErr
+      continue
+    }
+    const expected = item.size || Number(r.headers.get('content-length') || 0)
+    const hash = item.sha256 ? new Sha256() : null
+    let loaded = 0
+    let verdict = ''   // 'ok', 'short' or 'bad' once the whole body came in
+    const body = r.body.pipeThrough(new TransformStream({
+      transform(chunk, ctl) {
+        loaded += chunk.byteLength
+        if (hash) hash.update(chunk)
+        onBytes(loaded, expected)
+        ctl.enqueue(chunk)
+      },
+      flush() {
+        verdict = expected && loaded !== expected ? 'short' : hash && hash.hex() !== item.sha256 ? 'bad' : 'ok'
+        if (verdict !== 'ok') throw new Error(`${item.role} weights failed their check`)
+      },
+    }))
+    const headers = { 'Content-Type': 'application/octet-stream', 'X-CrowdGPT-Size': String(expected) }
+    if (item.sha256) headers['X-CrowdGPT-Sha256'] = item.sha256
+    try {
+      await cache.put(item.url, new Response(body, { headers }))
+      return true
+    } catch (e) {
+      // The browser can reject with its own error here, not with the AbortError of the stream.
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (e.name === 'AbortError') throw e
+      // HTTPS already guards the transfer, so a second download would give the same bytes.
+      if (verdict === 'bad') throw new Error(`${item.role} weights do not match their published SHA-256`)
+      if (verdict === 'short') {
+        lastErr = new Error(`${item.role} weights came short (${loaded} of ${expected} bytes)`)
+        continue
+      }
+      // The file came in whole and passed, or the storage is full. Either way the storage failed.
+      if (verdict === 'ok' || e.name === 'QuotaExceededError') return false
+      lastErr = e
+    }
+  }
+  throw lastErr || new Error(`${item.role} weights download failed`)
+}
+
 async function downloadWeights(md, opts = {}) {
   const list = weightUrls(md)
   let cache = null
-  try { if (canUseCacheStorage()) cache = await caches.open('crowdgpt-weights-v1') } catch { cache = null }
+  try { if (canUseCacheStorage()) cache = await caches.open(WEIGHTS_CACHE) } catch { cache = null }
   if (!cache) return { files: list, totalBytes: 0, cached: false, skipped: true }
+  await pruneWeightCache(cache, list)
   const total = list.reduce((a, b) => a + (b.size || 0), 0)
   opts.onProgress?.({ phase: 'weights', loaded: 0, total, label: 'weights' })
   let overall = 0
+  let cached = true
   for (const item of list) {
     let response = null
-    if (cache) {
-      try { response = await cache.match(item.url) } catch { cache = null }
-    }
+    // When the cache cannot even be read, the trainer reads the weights from the network.
+    try { response = await cache.match(item.url) } catch { response = null; cached = false }
     if (response) {
-      const len = Number(response.headers.get('content-length') || item.size || 0)
-      overall += len
-      opts.onProgress?.({ phase: 'weights', loaded: overall, total: total || overall, label: item.role })
-      continue
+      const ok = cachedWeightsOk(response, item)
+      try { await response.body?.cancel() } catch {}
+      if (!ok) {
+        try { await cache.delete(item.url) } catch {}
+        response = null
+      }
     }
-    const r = await fetch(item.url, { signal: opts.signal })
-    if (!r.ok) throw new Error(`${item.role} weights HTTP ${r.status}`)
-    const len = Number(r.headers.get('content-length') || item.size || 0)
-    if (cache) {
-      const [pass, save] = r.body.tee()
-      const put = cache.put(item.url, new Response(save, { headers: { 'Content-Type': 'application/octet-stream' } })).catch(() => {})
-      const counted = new Response(pass)
-      await readStreamWithProgress(counted, len, p => opts.onProgress?.({ phase: 'weights', label: item.role, loaded: overall + p.loaded, total: total || len }), opts.signal)
-      await put
-    } else {
-      await readStreamWithProgress(r, len, p => opts.onProgress?.({ phase: 'weights', label: item.role, loaded: overall + p.loaded, total: total || len }), opts.signal)
+    if (!response && cached) {
+      cached = await fetchIntoCache(cache, item,
+        (loaded, expected) => opts.onProgress?.({ phase: 'weights', label: item.role, loaded: overall + loaded, total: total || expected }),
+        opts.signal)
     }
-    overall += len
+    overall += item.size || 0
     opts.onProgress?.({ phase: 'weights', label: item.role, loaded: overall, total: total || overall })
   }
-  return { files: list, totalBytes: overall, cached: Boolean(cache) }
+  return { files: list, totalBytes: cached ? overall : 0, cached }
 }
 
 window.CrowdGPTBrowserClient = {

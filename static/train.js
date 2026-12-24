@@ -759,6 +759,7 @@ async function startPrepare() {
       },
     })
     if (ctrl.signal.aborted) return
+    if (!w.cached && !w.skipped) log(t('The browser could not store the weights, so they are read from the network.'))
     $('#data-weights').textContent = w.totalBytes
       ? t('{n} MB cached', { n: (w.totalBytes / 1048576).toFixed(0) })
       : t('Ready')

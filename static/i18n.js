@@ -191,7 +191,8 @@ const DATA = {
     "{used} / {total} GB": "{used} / {total} Go",
     "{used} GB used": "{used} Go utilisés",
     "Complete": "Terminé",
-    "Done": "Terminé"
+    "Done": "Terminé",
+    "The browser could not store the weights, so they are read from the network.": "Le navigateur n'a pas pu stocker les poids, ils sont donc lus depuis le réseau."
   },
   es: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -383,7 +384,8 @@ const DATA = {
     "{used} / {total} GB": "{used} / {total} GB",
     "{used} GB used": "{used} GB usados",
     "Complete": "Completado",
-    "Done": "Hecho"
+    "Done": "Hecho",
+    "The browser could not store the weights, so they are read from the network.": "El navegador no pudo guardar los pesos, así que se leen desde la red."
   },
   de: {
     "8 GB VRAM": "8 GB VRAM",
@@ -575,7 +577,8 @@ const DATA = {
     "{used} / {total} GB": "{used} / {total} GB",
     "{used} GB used": "{used} GB belegt",
     "Complete": "Abgeschlossen",
-    "Done": "Fertig"
+    "Done": "Fertig",
+    "The browser could not store the weights, so they are read from the network.": "Der Browser konnte die Gewichte nicht speichern, daher werden sie aus dem Netz gelesen."
   },
   pt: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -767,7 +770,8 @@ const DATA = {
     "{used} / {total} GB": "{used} / {total} GB",
     "{used} GB used": "{used} GB usados",
     "Complete": "Concluído",
-    "Done": "Concluído"
+    "Done": "Concluído",
+    "The browser could not store the weights, so they are read from the network.": "O navegador não conseguiu guardar os pesos, por isso são lidos da rede."
   },
   ja: {
     "8 GB VRAM": "8 GB VRAM",
@@ -959,7 +963,8 @@ const DATA = {
     "{used} / {total} GB": "{used} / {total} GB",
     "{used} GB used": "{used} GB 使用中",
     "Complete": "完了",
-    "Done": "完了"
+    "Done": "完了",
+    "The browser could not store the weights, so they are read from the network.": "ブラウザに重みを保存できなかったため、重みはネットワークから読み込まれます。"
   },
   zh: {
     "8 GB VRAM": "8 GB 显存",
@@ -1151,7 +1156,8 @@ const DATA = {
     "{used} / {total} GB": "{used} / {total} GB",
     "{used} GB used": "已用 {used} GB",
     "Complete": "完成",
-    "Done": "完成"
+    "Done": "完成",
+    "The browser could not store the weights, so they are read from the network.": "浏览器无法存储权重，因此权重将从网络读取。"
   }
 }
 const LANG_TAGS = { en: 'en', fr: 'fr', es: 'es', de: 'de', pt: 'pt-PT', zh: 'zh-Hans', ja: 'ja' }

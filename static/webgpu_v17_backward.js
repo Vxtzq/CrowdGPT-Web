@@ -1216,6 +1216,7 @@ async function backward(kernels, weights, cache, opts = {}) {
       })
       initialized = true
       drop(logits); drop(tgtT); drop(dlogits); drop(dHiddenChunk)
+      if (opts.sync !== false) await kernels.device.queue.onSubmittedWorkDone()
       if (opts.yield) await opts.yield()
     }
     return dHidden

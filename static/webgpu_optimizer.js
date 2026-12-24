@@ -150,7 +150,10 @@ async function createOptimizer(kernels, weights, opts = {}) {
         ? { ...hyper, weightDecay: decays(name) ? 0.01 : 0, gradScale }
         : hyper)
       gradIndex += 1
-      if (stepOpts.yield && (gradIndex & 15) === 0) await stepOpts.yield()
+      if (stepOpts.yield && (gradIndex & 15) === 0) {
+        await kernels.device.queue.onSubmittedWorkDone()
+        await stepOpts.yield()
+      }
     }
 
     if (engramRows && engramRows.size && engramStore) {

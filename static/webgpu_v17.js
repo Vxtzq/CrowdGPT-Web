@@ -1040,6 +1040,7 @@ async function forward(kernels, weights, opts = {}) {
       const vals = await lossT.read()
       for (const v of vals) sum += v
       logits.destroy(); tgtT.destroy(); lossT.destroy()
+      if (opts.sync !== false) await kernels.device.queue.onSubmittedWorkDone()
       if (opts.yield) await opts.yield()
     }
     return sum / rows

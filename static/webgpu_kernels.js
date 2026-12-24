@@ -1514,6 +1514,16 @@ class Kernels {
     return new GpuTensor(this, flatTensor.buffer, shape, elemOffset * 4)
   }
 
+  // The unrolled row kernels (layernorm, softmax and the v1.7 attention softmax) hold a fixed
+  // number of values per thread, with 256 threads per row. Past that they skip the rest of the
+  // row without any error, so refuse such a row before anything is allocated or dispatched.
+  _checkRowWidth(kernel, width, max) {
+    if (!(width > max)) return
+    const key = '{kernel} handles rows of at most {max} values, got {n}.'
+    const vars = { kernel, max, n: width }
+    throw new Error(window.CrowdGPTI18N ? window.CrowdGPTI18N.t(key, vars) : key.replace(/\{(\w+)\}/g, (_, k) => vars[k]))
+  }
+
   _uniform(values, byteLength = 32) {
     const b = new ArrayBuffer(byteLength)
     const u32 = new Uint32Array(b), f32 = new Float32Array(b)
@@ -1650,6 +1660,7 @@ class Kernels {
   }
 
   async layernorm(x, gamma, beta, rows, dim, eps = 1e-5) {
+    this._checkRowWidth('layernorm', dim, 1536)
     const out = this.empty([rows, dim])
     const p = this._uniform([[0, 'u32', rows], [4, 'u32', dim], [12, 'f32', eps]], 16)
     await this._run('layernorm', [p, x, gamma, beta, out], this._rowGroups(rows))
@@ -1658,6 +1669,7 @@ class Kernels {
   }
 
   async softmax(x, rows, cols) {
+    this._checkRowWidth('softmax', cols, 2048)
     const out = this.empty([rows, cols])
     const p = this._uniform([[0, 'u32', rows], [4, 'u32', cols]], 16)
     await this._run('softmax', [p, x, out], this._rowGroups(rows))
@@ -1787,6 +1799,7 @@ class Kernels {
   }
 
   async softmaxBackward(probs, dprobs, rows, cols) {
+    this._checkRowWidth('softmax backward', cols, 2048)
     const out = this.empty([rows, cols])
     const p = this._uniform([[0, 'u32', rows], [4, 'u32', cols]], 16)
     await this._run('softmax_backward', [p, probs, dprobs, out], this._rowGroups(rows))

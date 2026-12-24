@@ -195,6 +195,7 @@ function setStatus(status) {
     pause.disabled = true; pause.textContent = t('Pause')
     reset.disabled = false
   }
+  syncTrainLock()
 }
 function fmtCount(n) {
   n = Number(n) || 0
@@ -388,7 +389,7 @@ function pausePreview() {
   render()
 }
 function resumePreview() {
-  if (backend && typeof backend.resume === 'function') return backend.resume()
+  if (backend && typeof backend.resume === 'function') return claimTraining(() => backend.resume())
   if (state.status !== 'paused') return
   setStatus('running')
   log(t('Preview resumed.'))
@@ -716,6 +717,79 @@ async function browserTrainersOnline(server) {
     return n
   } catch { return 0 }
 }
+// Tabs of one browser profile share a device id, so the coordinator would give them the same
+// task and both would train it on one GPU. A Web Lock lets one tab prepare or train at a time.
+// Without navigator.locks every tab starts, as before.
+const TRAIN_LOCK = 'crowdgpt-trainer'
+let trainLockRelease = null
+let trainLockRequest = null
+let trainClaims = 0
+let trainFailed = false
+function takeTrainLock() {
+  if (trainLockRelease) return Promise.resolve(true)
+  const locks = navigator.locks
+  if (!locks || typeof locks.request !== 'function') return Promise.resolve(true)
+  if (!trainLockRequest) {
+    trainLockRequest = new Promise(resolve => {
+      try {
+        locks.request(TRAIN_LOCK, { ifAvailable: true }, lock => {
+          if (!lock) { resolve(false); return null }
+          // The lock stays with this tab until this promise resolves.
+          return new Promise(release => { trainLockRelease = release; resolve(true) })
+        }).catch(() => resolve(true))
+      } catch { resolve(true) }
+    }).finally(() => { trainLockRequest = null })
+  }
+  return trainLockRequest
+}
+// The lock is kept while the tab prepares, trains, is paused or sends its delta. A paused run
+// still holds its task. A run that failed cannot go on, so it lets the lock go.
+function trainingActive() {
+  if (trainClaims > 0 || liveController) return true
+  if (state.status === 'running') return true
+  return state.status === 'paused' && !trainFailed
+}
+function syncTrainLock() {
+  if (!trainLockRelease || trainingActive()) return
+  const release = trainLockRelease
+  trainLockRelease = null
+  release()
+}
+// Keeps the lock until a trainer's start() or resume() returns, which is after the upload. The
+// claim counts before the call, because Run again first resets the trainer to idle.
+function claimTraining(run) {
+  trainClaims += 1
+  let pending
+  try { pending = Promise.resolve(run()) } catch (e) { pending = Promise.reject(e) }
+  return pending
+    .catch(e => { trainFailed = true; throw e })
+    .finally(() => { trainClaims -= 1; syncTrainLock() })
+}
+function otherTabNotice() {
+  const message = t('Another tab is already training. Use that tab or stop it first.')
+  log(message)
+  const note = $('#control-note')
+  if (note) note.textContent = message
+}
+window.addEventListener('crowdgpt-training-failed', () => { trainFailed = true; syncTrainLock() })
+window.addEventListener('crowdgpt-gpu-lost', () => { trainFailed = true; syncTrainLock() })
+// Start and Run again. With no trainer attached, startPrepare takes the lock itself, also when
+// it runs after a sign-in.
+async function startClicked() {
+  const start = $('#btn-start')
+  if (start) start.disabled = true
+  try {
+    await claimTraining(async () => {
+      if (!(await takeTrainLock())) { otherTabNotice(); return }
+      trainFailed = false
+      await startPreview()
+    })
+  } finally {
+    // Start was disabled above. Give it back its normal state if nothing started, for example
+    // when another tab trains or this one has to sign in first.
+    if (!liveController && !webgpuFailed) setStatus(state.status)
+  }
+}
 async function startPrepare() {
   if (liveController) return
   const startBtn = $('#btn-start')
@@ -732,6 +806,27 @@ async function startPrepare() {
   const ctrl = new AbortController()
   liveController = ctrl
   latestPrep = ctrl
+  // The claim counts while the lock is asked for, so that a fresh lock cannot go before this
+  // preparation is under way. Every way out of this preparation gives it back once.
+  trainClaims += 1
+  let claimed = true
+  const unclaim = () => {
+    if (!claimed) return
+    claimed = false
+    trainClaims -= 1
+    syncTrainLock()
+  }
+  const locked = await takeTrainLock()
+  if (!locked || ctrl.signal.aborted) {
+    if (liveController === ctrl) liveController = null
+    unclaim()
+    if (!locked && !ctrl.signal.aborted) {
+      otherTabNotice()
+      if (startBtn) { startBtn.disabled = false; startBtn.textContent = t('Start training') }
+    }
+    return
+  }
+  trainFailed = false
   // Run again and Start after a failure begin a new run, so clear what the last one left.
   if (state.status !== 'idle') resetPreview()
   if (startBtn) {
@@ -742,6 +837,7 @@ async function startPrepare() {
   try { g = await ensureGpu() }
   catch (e) {
     if (liveController === ctrl) liveController = null
+    unclaim()
     if (ctrl.signal.aborted) return
     log(t('WebGPU unavailable: {message}', { message: e.message }))
     setDataState('Error')
@@ -749,11 +845,13 @@ async function startPrepare() {
     if (startBtn) { startBtn.disabled = true; startBtn.textContent = t('Start training') }
     return
   }
-  if (ctrl.signal.aborted) return
+  if (ctrl.signal.aborted) { unclaim(); return }
   const resetBtn = $('#btn-reset')
   if (resetBtn) resetBtn.disabled = false
   await gpuFree
-  if (ctrl.signal.aborted) return
+  if (ctrl.signal.aborted) { unclaim(); return }
+  // Only now, as the trainer before can report errors until it has freed its buffers.
+  g.clearGpuError?.()
   let readyTrainer = null
   let client = null
   // The task this preparation got. A preparation that Reset stopped only ever hands back this
@@ -924,6 +1022,16 @@ async function startPrepare() {
         throw new DOMException('Aborted', 'AbortError')
       }
       g.weights = loaded
+      // A buffer the GPU could not create shows up only as an error event, so check before
+      // training on these weights. Free them right away if the load failed.
+      try { await g.settleGpuError?.() }
+      catch (e) {
+        try { g.weights.destroy() } catch {}
+        g.weights = null
+        throw e
+      }
+      // Reset can come during that check too, and then no trainer may start.
+      if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError')
       hideProgressPopup()
       $('#data-weights').textContent = t('Loaded on GPU (bf16)')
       window.CrowdGPTBrowserTrainer?.update({
@@ -956,7 +1064,7 @@ async function startPrepare() {
         const message = errorText(e)
         log(t('Task preparation failed: {message}', { message }))
         setDataState('Error')
-        if (/out of memory|device lost|WebGPU|buffer size|createBuffer/i.test(message)) showCrashModal(message)
+        if (e?.gpuError || /out of memory|device lost|WebGPU|buffer size|createBuffer/i.test(message)) showCrashModal(message)
       }
     }
   } finally {
@@ -966,7 +1074,7 @@ async function startPrepare() {
     // No trainer came out of it. Hand the task back if this preparation still holds it.
     if (!readyTrainer && myTask && openTask === myTask) releaseOpenTask()
     if (readyTrainer) {
-      Promise.resolve(readyTrainer.start()).catch(e => {
+      claimTraining(() => readyTrainer.start()).catch(e => {
         const message = errorText(e)
         client?.stopHeartbeat?.()
         log(t('Training failed: {message}', { message }))
@@ -980,6 +1088,7 @@ async function startPrepare() {
         startBtn.textContent = t('Start training')
       }
     }
+    unclaim()
   }
 }
 
@@ -1068,7 +1177,7 @@ for (const btn of document.querySelectorAll('[data-theme-choice]')) {
   btn.addEventListener('click', () => setTheme(btn.dataset.themeChoice))
 }
 
-$('#btn-start').addEventListener('click', startPreview)
+$('#btn-start').addEventListener('click', startClicked)
 $('#btn-pause').addEventListener('click', pausePreview)
 $('#btn-reset').addEventListener('click', resetAll)
 $('#copy-linux-cmd')?.addEventListener('click', async () => {

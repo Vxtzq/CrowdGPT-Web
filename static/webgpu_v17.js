@@ -605,6 +605,7 @@ if (K && !K.prototype._v17Patched) {
     return out
   }
   K.prototype.v17SoftmaxInPlace = async function(buf, rows, cols) {
+    this._checkRowWidth('v1.7 attention softmax', cols, 4096)
     const g = rowGrid(rows)
     const p = this._uniform([[0, 'u32', rows], [4, 'u32', cols], [8, 'u32', g[0]], [12, 'u32', 0]], 16)
     await this._run('v17_softmax_ip', [p, buf], g)
@@ -612,6 +613,7 @@ if (K && !K.prototype._v17Patched) {
     return buf
   }
   K.prototype.v17SoftmaxBackwardInPlace = async function(probs, dprobs, rows, cols) {
+    this._checkRowWidth('v1.7 attention softmax backward', cols, 4096)
     const g = rowGrid(rows)
     const p = this._uniform([[0, 'u32', rows], [4, 'u32', cols], [8, 'u32', g[0]], [12, 'u32', 0]], 16)
     await this._run('v17_softmax_b_ip', [p, probs, dprobs], g)

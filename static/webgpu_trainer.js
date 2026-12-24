@@ -123,6 +123,13 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     if (document.visibilityState !== 'visible') return Promise.resolve()
     return new Promise(resolve => setTimeout(resolve, 0))
   }
+  // The device reports out-of-memory and validation errors as events (webgpu_backend.js), and
+  // the work that hit one is dropped. So a step with an error must not count, and no delta may
+  // be built from it. Reading the flag costs nothing, so it is checked a few times per step.
+  const checkGpu = () => { if (typeof gpu.checkGpuError === 'function') gpu.checkGpuError() }
+  const dropCache = cache => {
+    try { (desktop ? window.CrowdGPTWebGPUV17?.destroyCache : window.CrowdGPTWebGPUForward?.destroyCache)?.(cache) } catch {}
+  }
 
   const snapshot = (extra = {}) => ({
     status: state.running ? (state.paused ? 'paused' : 'running') : 'idle',
@@ -152,6 +159,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   async function stepOnce() {
     if (!dataset || typeof dataset.getBatch !== 'function') throw new Error('No dataset loaded for training.')
     const myGeneration = generation
+    // Only a live step fails on a GPU error. A step that Reset cancelled can hit errors on
+    // buffers that were freed under it, and it just ends.
+    const gpuCheck = () => { if (myGeneration === generation) checkGpu() }
+    gpuCheck()
     const batch = dataset.getBatch(state.step, rowsPerStep)
     const rows = batch?.input || []
     if (!rows.length) throw new Error('Dataset returned an empty batch.')
@@ -196,12 +207,18 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         try { (desktop ? window.CrowdGPTWebGPUV17?.destroyCache : window.CrowdGPTWebGPUForward?.destroyCache)?.(f.cache) } catch {}
         return { cancelled: true }
       }
+      // Free the activations of a pass that hit an error before the step stops.
+      if (gpu.gpuError && myGeneration === generation) {
+        dropCache(f.cache)
+        checkGpu()
+      }
       if (r === 0) phaseLog('Forward pass done; starting backward.')
       if (desktop && !acc) acc = { grads: {}, wteRows: new Map(), engramRows: new Map() }
       const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
         config, yield: yieldUi, chunkBytes,
         ...(desktop ? { grads: acc.grads, wteRows: acc.wteRows, engramRows: acc.engramRows } : {}),
       })
+      gpuCheck()
       lossTotal += f.loss
       if (!desktop) {
         phaseLog('Backward pass done; updating weights.')
@@ -232,6 +249,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         }
       }
     }
+    gpuCheck()
     const dt = Math.max(1e-3, (performance.now() - t0) / 1000)
     state.step += 1
     state.elapsed += dt
@@ -294,6 +312,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     })
     ui()?.update?.({ log: 'Building sparse delta…' })
     try {
+      // An error from the last steps can still be on its way. Wait for it, so that no delta is
+      // built from weights the GPU did not really update.
+      if (typeof gpu.settleGpuError === 'function') await gpu.settleGpuError()
       const file = await D.buildDeltaBundle(kernels, weights, optimizer, meta, {
         steps: state.step,
         optimizerSteps: desktop ? state.applied : state.step,
@@ -327,6 +348,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         detail: `Sending ${mb} MB to the coordinator...`,
         pct: 0,
       })
+      checkGpu()
       const resp = await client.submitDelta(file.bytes, file.header, {
         onProgress(p) {
           if (p?.phase === 'retry') {
@@ -367,6 +389,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       return duplicate ? 'duplicate' : 'sent'
     } catch (e) {
       ui()?.hideProgress?.()
+      if (e?.gpuError) window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: e.message } }))
       const detail = typeof e?.detail === 'string' ? e.detail : (e?.detail ? JSON.stringify(e.detail) : '')
       window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}${detail ? ` ${detail}` : ''}` })
       console.error('Delta upload failed:', e)
@@ -495,6 +518,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       if (state.running || state.spent) return
       state.running = true
       state.paused = false
+      // A new run starts with a clean GPU error state. No older step is running at this point,
+      // and the page checked the weight load already.
+      gpu.clearGpuError?.()
       if (!state.startedAt) state.startedAt = performance.now()
       state.elapsed = 0
       window.CrowdGPTBrowserTrainer?.update({

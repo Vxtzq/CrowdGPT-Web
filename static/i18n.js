@@ -196,7 +196,11 @@ const DATA = {
     "Sending the delta": "Envoi du delta",
     "Sending…": "Envoi…",
     "The coordinator closed this task.": "Le coordinateur a fermé cette tâche.",
-    "The coordinator has blocked this client for now.": "Le coordinateur a bloqué ce client pour le moment."
+    "The coordinator has blocked this client for now.": "Le coordinateur a bloqué ce client pour le moment.",
+    "The GPU ran out of memory. Lower the VRAM budget or close other apps that use the GPU, then start again.": "Le GPU n'a plus de mémoire. Baissez le budget VRAM ou fermez les autres applications qui utilisent le GPU, puis relancez.",
+    "WebGPU reported an error ({message}).": "WebGPU a signalé une erreur ({message}).",
+    "Another tab is already training. Use that tab or stop it first.": "Un autre onglet s'entraîne déjà. Utilisez cet onglet ou arrêtez-le d'abord.",
+    "{kernel} handles rows of at most {max} values, got {n}.": "{kernel} accepte au plus {max} valeurs par ligne, reçu {n}."
   },
   es: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -393,7 +397,11 @@ const DATA = {
     "Sending the delta": "Enviando el delta",
     "Sending…": "Enviando…",
     "The coordinator closed this task.": "El coordinador cerró esta tarea.",
-    "The coordinator has blocked this client for now.": "El coordinador ha bloqueado este cliente por ahora."
+    "The coordinator has blocked this client for now.": "El coordinador ha bloqueado este cliente por ahora.",
+    "The GPU ran out of memory. Lower the VRAM budget or close other apps that use the GPU, then start again.": "La GPU se quedó sin memoria. Baja el presupuesto de VRAM o cierra otras aplicaciones que usen la GPU y vuelve a empezar.",
+    "WebGPU reported an error ({message}).": "WebGPU informó de un error ({message}).",
+    "Another tab is already training. Use that tab or stop it first.": "Otra pestaña ya está entrenando. Usa esa pestaña o detenla primero.",
+    "{kernel} handles rows of at most {max} values, got {n}.": "{kernel} admite como máximo {max} valores por fila, recibió {n}."
   },
   de: {
     "8 GB VRAM": "8 GB VRAM",
@@ -590,7 +598,11 @@ const DATA = {
     "Sending the delta": "Delta wird gesendet",
     "Sending…": "Wird gesendet…",
     "The coordinator closed this task.": "Der Koordinator hat diese Aufgabe beendet.",
-    "The coordinator has blocked this client for now.": "Der Koordinator hat diesen Client vorerst gesperrt."
+    "The coordinator has blocked this client for now.": "Der Koordinator hat diesen Client vorerst gesperrt.",
+    "The GPU ran out of memory. Lower the VRAM budget or close other apps that use the GPU, then start again.": "Der GPU ist der Speicher ausgegangen. Senke das VRAM-Budget oder schließe andere Apps, die die GPU nutzen, und starte dann neu.",
+    "WebGPU reported an error ({message}).": "WebGPU hat einen Fehler gemeldet ({message}).",
+    "Another tab is already training. Use that tab or stop it first.": "Ein anderer Tab trainiert bereits. Nutze diesen Tab oder stoppe ihn zuerst.",
+    "{kernel} handles rows of at most {max} values, got {n}.": "{kernel} verarbeitet höchstens {max} Werte pro Zeile, erhalten {n}."
   },
   pt: {
     "8 GB VRAM": "8 GB de VRAM",
@@ -787,7 +799,11 @@ const DATA = {
     "Sending the delta": "A enviar o delta",
     "Sending…": "A enviar…",
     "The coordinator closed this task.": "O coordenador fechou esta tarefa.",
-    "The coordinator has blocked this client for now.": "O coordenador bloqueou este cliente por agora."
+    "The coordinator has blocked this client for now.": "O coordenador bloqueou este cliente por agora.",
+    "The GPU ran out of memory. Lower the VRAM budget or close other apps that use the GPU, then start again.": "A GPU ficou sem memória. Baixe o orçamento de VRAM ou feche outras aplicações que usam a GPU e depois comece de novo.",
+    "WebGPU reported an error ({message}).": "O WebGPU comunicou um erro ({message}).",
+    "Another tab is already training. Use that tab or stop it first.": "Outro separador já está a treinar. Use esse separador ou pare-o primeiro.",
+    "{kernel} handles rows of at most {max} values, got {n}.": "{kernel} aceita no máximo {max} valores por linha, recebeu {n}."
   },
   ja: {
     "8 GB VRAM": "8 GB VRAM",
@@ -984,7 +1000,11 @@ const DATA = {
     "Sending the delta": "delta を送信中",
     "Sending…": "送信中…",
     "The coordinator closed this task.": "コーディネーターがこのタスクを終了しました。",
-    "The coordinator has blocked this client for now.": "コーディネーターがこのクライアントを一時的にブロックしています。"
+    "The coordinator has blocked this client for now.": "コーディネーターがこのクライアントを一時的にブロックしています。",
+    "The GPU ran out of memory. Lower the VRAM budget or close other apps that use the GPU, then start again.": "GPU のメモリが不足しました。VRAM 予算を下げるか、GPU を使う他のアプリを閉じてから、もう一度開始してください。",
+    "WebGPU reported an error ({message}).": "WebGPU がエラーを報告しました ({message})。",
+    "Another tab is already training. Use that tab or stop it first.": "別のタブがすでにトレーニング中です。そのタブを使うか、先に停止してください。",
+    "{kernel} handles rows of at most {max} values, got {n}.": "{kernel} は 1 行あたり最大 {max} 個の値しか扱えません ({n} 個でした)。"
   },
   zh: {
     "8 GB VRAM": "8 GB 显存",
@@ -1181,7 +1201,11 @@ const DATA = {
     "Sending the delta": "正在发送 delta",
     "Sending…": "发送中…",
     "The coordinator closed this task.": "协调器已关闭此任务。",
-    "The coordinator has blocked this client for now.": "协调器暂时阻止了此客户端。"
+    "The coordinator has blocked this client for now.": "协调器暂时阻止了此客户端。",
+    "The GPU ran out of memory. Lower the VRAM budget or close other apps that use the GPU, then start again.": "GPU 内存不足。请降低显存预算或关闭其他使用 GPU 的应用，然后重新开始。",
+    "WebGPU reported an error ({message}).": "WebGPU 报告了一个错误（{message}）。",
+    "Another tab is already training. Use that tab or stop it first.": "另一个标签页已在训练。请使用那个标签页，或先将其停止。",
+    "{kernel} handles rows of at most {max} values, got {n}.": "{kernel} 每行最多处理 {max} 个值，收到 {n} 个。"
   }
 }
 const LANG_TAGS = { en: 'en', fr: 'fr', es: 'es', de: 'de', pt: 'pt-PT', zh: 'zh-Hans', ja: 'ja' }

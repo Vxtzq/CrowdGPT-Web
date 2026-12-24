@@ -992,7 +992,7 @@ window.CrowdGPTBrowserTrainer = {
   updateProgress(snapshot = {}) { updateProgressPopup(snapshot) },
   hideProgress() { hideProgressPopup() },
   update(snapshot = {}) {
-    const fields = ['status', 'step', 'totalSteps', 'elapsed', 'tps', 'loss', 'vram', 'vramTotal', 'tokens', 'precision', 'predictions', 'prompt', 'adapter', 'backendName']
+    const fields = ['status', 'step', 'totalSteps', 'elapsed', 'tps', 'loss', 'vram', 'vramPeak', 'vramTotal', 'tokens', 'precision', 'predictions', 'prompt', 'adapter', 'backendName']
     let metricsChanged = false
     let predictionsChanged = false
     let pointsChanged = false

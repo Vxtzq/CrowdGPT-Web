@@ -1,5 +1,6 @@
 Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
 Copyright 2017 IBM Corp. and iA Inc. (https://github.com/iaolo/iA-Fonts)
+Copyright 2017 IBM Corp. with Reserved Font Name "Plex" (https://github.com/IBM/plex)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 

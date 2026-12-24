@@ -588,6 +588,20 @@ function initAuth() {
     const input = $(id); if (input) input.value = server
   }
 }
+// Browser tabs pool only with other browser tabs, so a lone tab waits. The public stats
+// count them per pool row ("WEBGPU-fp32-..."), which is enough to say whether anyone is there.
+async function browserTrainersOnline(server) {
+  try {
+    const r = await fetch(`${server}/api/stats`, { cache: 'no-store' })
+    if (!r.ok) return 0
+    const rows = (await r.json())?.matchmaking?.poolBreakdown || {}
+    let n = 0
+    for (const [key, row] of Object.entries(rows)) {
+      if (key.startsWith('WEBGPU-')) n += Number(row?.clients || 0)
+    }
+    return n
+  } catch { return 0 }
+}
 async function startPrepare() {
   if (liveController) return
   const startBtn = $('#btn-start')
@@ -615,6 +629,8 @@ async function startPrepare() {
   }
   const ctrl = new AbortController()
   liveController = ctrl
+  const resetBtn = $('#btn-reset')
+  if (resetBtn) resetBtn.disabled = false
   let readyTrainer = null
   let client = null
   $('#data-pool').textContent = t('Connecting…')
@@ -633,6 +649,7 @@ async function startPrepare() {
       log(t('Not signed in: waiting in the public pool. Sign in with a power-user account to train solo.'))
     }
     let waitNotice = false
+    let pairNotice = false
     const md = await client.pollTask({
       signal: ctrl.signal,
       onWait({ fill, size, message }) {
@@ -640,6 +657,13 @@ async function startPrepare() {
         const label = fill && size ? t('Pool {fill}/{size}', { fill, size }) : (message || t('Waiting'))
         $('#data-pool').textContent = label
         if (startBtn) startBtn.textContent = fill && size ? t('Waiting {fill}/{size}…', { fill, size }) : t('Waiting…')
+        if (fill && size && !pairNotice) {
+          pairNotice = true
+          log(t('Browser tabs only train together with other browser tabs, so this waits until someone else starts one. Press Reset to stop waiting.'))
+          browserTrainersOnline(client.server).then(n => {
+            if (n && !ctrl.signal.aborted) log(t('Browser trainers online now, you included: {n}.', { n }))
+          })
+        }
         if (!client.token && !waitNotice) {
           waitNotice = true
           log(t('Still waiting for a pool. Sign in with a power-user account to skip pooling.'))

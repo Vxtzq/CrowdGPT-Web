@@ -19,6 +19,8 @@ const state = {
   tps: 0,
   loss: null,
   vram: 0,
+  vramPeak: 0,
+  vramBudget: 8,
   vramTotal: 12,
   tokens: 0,
   precision: 'fp32',
@@ -147,16 +149,18 @@ function renderMetrics() {
     : state.status === 'paused' ? t('Paused') : state.status === 'done' ? t('Task finished') : t('No task running')
   $('#metric-tps').textContent = state.tps ? Math.round(state.tps).toLocaleString('en-US') : '0'
   $('#metric-loss').textContent = state.loss == null ? '–' : state.loss.toFixed(3)
-  $('#metric-vram').textContent = state.vram.toFixed(1)
-  $('#metric-vram').title = t('WebGPU buffers currently allocated by the trainer')
+  const live = Number(state.vram) || 0
+  const peak = Math.max(live, Number(state.vramPeak) || 0, Number(gpu?.vramPeakGb) || 0)
+  const budget = Math.max(1, Number(state.vramBudget) || 8)
+  const gpuTotal = Number(state.vramTotal) || 0
+  $('#metric-vram').textContent = peak.toFixed(1)
+  $('#metric-vram').title = `${t('Peak WebGPU buffers allocated by the trainer')} (${live.toFixed(1)} GB live${gpuTotal ? `, ${gpuTotal.toFixed(1)} GB GPU` : ''})`
   $('#metric-tokens').textContent = fmtCount(state.tokens)
   $('#metric-tokens').title = `${Math.round(state.tokens).toLocaleString('en-US')} tokens`
-  const total = Number(state.vramTotal) > 0 ? Number(state.vramTotal) : 0
-  $('#vram-label').textContent = total
-    ? t('{used} / {total} GB', { used: state.vram.toFixed(1), total: total.toFixed(1) })
-    : t('{used} GB used', { used: state.vram.toFixed(1) })
-  $('#vram-track').hidden = !total
-  $('#vram-fill').style.width = total ? `${Math.min(100, state.vram / total * 100)}%` : '0%'
+  $('#vram-label').textContent = t('{used} / {total} GB', { used: peak.toFixed(1), total: budget.toFixed(1) })
+  $('#vram-label').title = `${t('Peak WebGPU buffers')} / ${t('VRAM budget')} (${live.toFixed(1)} GB live)`
+  $('#vram-track').hidden = !budget
+  $('#vram-fill').style.width = budget ? `${Math.min(100, peak / budget * 100)}%` : '0%'
   $('#device-precision').textContent = state.precision || 'fp32'
   $('#device-uptime').textContent = fmtTime(state.elapsed)
   $('#device-state').textContent = t(DEVICE_STATE_KEYS[state.status] || 'Waiting')
@@ -251,6 +255,8 @@ function resetPreview() {
   state.tps = 0
   state.loss = null
   state.vram = gpu ? Number(gpu.vramUsedGb || 0) : 0
+  state.vramPeak = 0
+  state.vramBudget = loadVramBudget()
   state.vramTotal = 12
   state.tokens = 0
   state.precision = 'fp32'
@@ -860,11 +866,14 @@ function loadVramBudget() {
 function initVramBudget() {
   const sel = $('#vram-mode')
   if (!sel) return
-  sel.value = String(loadVramBudget())
+  state.vramBudget = loadVramBudget()
+  sel.value = String(state.vramBudget)
   sel.addEventListener('change', () => {
     const gb = Number(sel.value) || 8
+    state.vramBudget = gb
     try { localStorage.setItem('crowdgpt_vram_budget', String(gb)) } catch {}
     if (gpu) gpu.vramBudgetGb = gb
+    renderMetrics()
     log(t('VRAM budget set to {gb} GB; applied on the next step.', { gb }))
   })
 }

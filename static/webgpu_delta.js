@@ -583,6 +583,7 @@ async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
   const chunkElems = Math.max(2, (opts.chunkElems || 1_000_000) & ~1)
   const wteMean = opts.wteMean || null
   const projFactor = opts.embBeta != null && opts.embBeta < 1 ? 1 - opts.embBeta : 0
+  const controlMasters = opts.controlMasters || null
   const pairs = []
   let entries = 0
   let processed = 0
@@ -592,19 +593,23 @@ async function computeDenseDelta(kernels, weights, baseUrl, opts = {}) {
     const top = new StreamingTopK(k)
     const isWte = param.name === 'wte.weight' || param.name === 'embed_tokens.weight'
     const dimWte = param.shape.length === 2 ? param.shape[1] : 1
+    const masterF32 = controlMasters?.has(param.name) ? await controlMasters.get(param.name).read() : null
     let offset = 0
     while (offset < param.numel) {
       const n = Math.min(chunkElems, param.numel - offset)
       const bytesLen = n * 2
       const baseBytes = await stream.readExact(bytesLen)
-      const ref = modelStore.resolveByteRange((param.offset + offset) * 2, bytesLen)
-      const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
       const baseU16 = new Uint16Array(baseBytes.buffer, baseBytes.byteOffset, n)
-      const curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+      let curU16 = null
+      if (!masterF32) {
+        const ref = modelStore.resolveByteRange((param.offset + offset) * 2, bytesLen)
+        const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
+        curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+      }
       const globalStart = param.offset + offset
       let col = offset % dimWte
       for (let j = 0; j < n; j++) {
-        let delta = bf16Lut[curU16[j]] - bf16Lut[baseU16[j]]
+        let delta = (masterF32 ? masterF32[offset + j] : bf16Lut[curU16[j]]) - bf16Lut[baseU16[j]]
         if (isWte && projFactor && wteMean) delta -= projFactor * wteMean[col]
         top.push(globalStart + j, delta)
         if (++col === dimWte) col = 0
@@ -657,23 +662,28 @@ async function computeSpk3Delta(kernels, weights, baseUrl, opts = {}) {
   const chunkElems = Math.max(2, (opts.chunkElems || 1_000_000) & ~1)
   const wteMean = opts.wteMean || null
   const projFactor = opts.embBeta != null && opts.embBeta < 1 ? 1 - opts.embBeta : 0
+  const controlMasters = opts.controlMasters || null
   let ctlWrite = 0, chunkFill = 0, chunkIndex = 0, entries = totalControls, chunks = 0
   for (const param of layout.params) {
     const isControl = param.numel <= SPK3_MAX_CONTROL
     const isWte = param.name === 'wte.weight' || param.name === 'embed_tokens.weight'
     const dimWte = param.shape.length === 2 ? param.shape[1] : 1
+    const masterF32 = controlMasters?.has(param.name) ? await controlMasters.get(param.name).read() : null
     let offset = 0
     while (offset < param.numel) {
       const n = Math.min(chunkElems, param.numel - offset)
       const bytesLen = n * 2
       const baseBytes = await stream.readExact(bytesLen)
-      const ref = modelStore.resolveByteRange((param.offset + offset) * 2, bytesLen)
-      const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
       const baseU16 = new Uint16Array(baseBytes.buffer, baseBytes.byteOffset, n)
-      const curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+      let curU16 = null
+      if (!masterF32) {
+        const ref = modelStore.resolveByteRange((param.offset + offset) * 2, bytesLen)
+        const curBytes = await readGpuSlice(device, ref.buffer, ref.byteOffset, bytesLen)
+        curU16 = new Uint16Array(curBytes.buffer, curBytes.byteOffset, n)
+      }
       let col = offset % dimWte
       for (let j = 0; j < n; j++) {
-        let delta = bf16Lut[curU16[j]] - bf16Lut[baseU16[j]]
+        let delta = (masterF32 ? masterF32[offset + j] : bf16Lut[curU16[j]]) - bf16Lut[baseU16[j]]
         if (isWte && projFactor && wteMean) delta -= projFactor * wteMean[col]
         if (++col === dimWte) col = 0
         if (isControl) controls[ctlWrite++] = delta
@@ -735,14 +745,15 @@ async function buildDeltaBundle(kernels, weights, optimizer, meta, opts = {}) {
         chunkElems: opts.chunkElems, signal: opts.signal, yield: opts.yield,
       })
     : null
+  const controlMasters = optimizer?.controlMasters || null
   const dense = spk3Tag
     ? await computeSpk3Delta(kernels, weights, modelUrl, {
         chunkElems: opts.chunkElems, signal: opts.signal, onProgress: opts.onProgress,
-        yield: opts.yield, embBeta, wteMean, layout, config: cfg,
+        yield: opts.yield, embBeta, wteMean, layout, config: cfg, controlMasters,
       })
     : await computeDenseDelta(kernels, weights, modelUrl, {
         frac, chunkElems: opts.chunkElems, signal: opts.signal, onProgress: opts.onProgress,
-        yield: opts.yield, embBeta, wteMean, layout, config: cfg,
+        yield: opts.yield, embBeta, wteMean, layout, config: cfg, controlMasters,
       })
   const cfgEngDim = Number(cfg.engramDim || cfg.dim)
   const engramStore = weights.engram || null

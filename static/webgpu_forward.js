@@ -19,6 +19,8 @@ function ropeTables(kernels, headDim, seq) {
 }
 
 async function normF32(kernels, weights, name, dim) {
+  const master = weights?._fp32Masters?.get(name)
+  if (master) return master
   let cache = normCache.get(weights)
   if (!cache) { cache = new Map(); normCache.set(weights, cache) }
   if (!cache.has(name)) {

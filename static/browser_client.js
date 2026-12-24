@@ -126,8 +126,10 @@ class Coordinator {
       'X-Client-Target-Lr': '1',
       'X-Client-Target-Warmup': '1',
       // Crowd-v1.7 trains with the desktop client's rows, accumulation, warmup and clipping,
-      // so the server may pair this tab with an fp32 desktop pool after its fallback wait.
-      'X-Client-Train-Recipe': 'desktop',
+      // plus fp32 master weights/moments for all <=6144-element control tensors and deterministic
+      // cohort-seeded stochastic rounding for bf16 matrix/Engram updates ("desktop-v2" separates
+      // fixed tabs from pre-fix cached "desktop" tabs on the coordinator).
+      'X-Client-Train-Recipe': 'desktop-v2',
       'X-Client-Compiled': '0',
       'X-Client-Model-Versions': 'v1.6,v1.7',
       'X-Client-DeltaNet-Kernel': 'torch',

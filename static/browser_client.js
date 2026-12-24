@@ -8,6 +8,23 @@ const CLIENT_VERSION = '4.45'
 const MIB = 1024 * 1024
 const COHORT_MAX_SLICE = 64 * MIB
 
+// The desktop client waits up to 15 minutes for a busy or unreachable coordinator before it gives
+// up on a finished task, and the browser does the same.
+const UPLOAD_BUDGET_MS = 15 * 60 * 1000
+// 502, 504 and 52x come from the proxy while the coordinator restarts or is slow, 503 while it
+// aggregates or its upload slots are full, and 429 when it rate limits.
+const BUSY = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524])
+// On /fl/submit/status a 429, 500 or 503 is the stored outcome of the delta check and comes back on
+// every poll, so only the proxy errors are polled again.
+const STATUS_BUSY = new Set([...BUSY].filter(s => ![429, 500, 503].includes(s)))
+const backoffMs = n => Math.min(60, 5 * 2 ** n) * 1000
+
+const withTimeout = (signal, ms) => {
+  if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') return signal
+  if (!signal) return AbortSignal.timeout(ms)
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : signal
+}
+
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'))
   const timer = setTimeout(() => { cleanup(); resolve() }, ms)
@@ -219,6 +236,28 @@ class Coordinator {
     return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
   }
 
+  // Repeats a request while the coordinator is unreachable or busy, until budgetMs runs out.
+  // Returns the last answer, or throws when the last try got no answer at all.
+  async _whileBusy(request, budgetMs, opts = {}, busy = BUSY) {
+    const deadline = Date.now() + budgetMs
+    for (let n = 0; ; n++) {
+      let res = null
+      let err = null
+      try { res = await request() } catch (e) {
+        if (e?.name === 'AbortError') throw e
+        err = e
+      }
+      if (res && !busy.has(res.status)) return res
+      const wait = backoffMs(n)
+      if (Date.now() + wait > deadline) {
+        if (res) return res
+        throw new CoordinatorError(`Cannot reach ${this.server}: ${err?.message || err}`)
+      }
+      opts.onProgress?.({ phase: 'retry', status: res ? res.status : 0, waitS: wait / 1000 })
+      await sleep(wait)
+    }
+  }
+
   async _submitChunkedDelta(bytes, meta = {}, opts = {}) {
     const checksum = await this._sha256Hex(bytes)
     let chunkSize = 32 * 1024 * 1024
@@ -226,11 +265,11 @@ class Coordinator {
       const chunks = Math.max(1, Math.ceil(bytes.byteLength / chunkSize))
       opts.onProgress?.({ phase: 'init', loaded: 0, total: bytes.byteLength, chunks, index: 0 })
       const initPayload = { ...meta, totalBytes: bytes.byteLength, chunkSize, chunks, checksum }
-      const initRes = await fetch(`${this.server}/fl/submit/init`, {
+      const initRes = await this._whileBusy(() => fetch(`${this.server}/fl/submit/init`, {
         method: 'POST',
         headers: { ...this.headers(), 'Content-Type': 'application/json' },
         body: JSON.stringify(initPayload),
-      })
+      }), UPLOAD_BUDGET_MS, opts)
       if (initRes.status === 413 && chunkSize > 8 * 1024 * 1024) {
         chunkSize = Math.max(8 * 1024 * 1024, Math.floor(chunkSize / 2))
         continue
@@ -247,10 +286,12 @@ class Coordinator {
         const end = Math.min(bytes.byteLength, start + chunkSize)
         const part = bytes.subarray(start, end)
         const partSha = await this._sha256Hex(part)
-        let attempt = 0
-        for (;;) {
+        const chunkDeadline = Date.now() + UPLOAD_BUDGET_MS
+        for (let attempt = 1; ; attempt++) {
+          let rr = null
+          let err = null
           try {
-            const rr = await fetch(`${this.server}/fl/submit/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${idx}`, {
+            rr = await fetch(`${this.server}/fl/submit/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${idx}`, {
               method: 'POST',
               headers: {
                 ...this.headers(),
@@ -259,25 +300,24 @@ class Coordinator {
               },
               body: part,
             })
-            if (rr.status === 413) {
-              if (chunkSize > 8 * 1024 * 1024) { shrink = true; break }
-              throw new CoordinatorError('Chunk too large even at minimum chunk size.', 413, await errorDetail(rr))
-            }
-            if (rr.status === 429) {
-              const wait = Math.min(60, Math.max(1, Number(rr.headers.get('Retry-After') || 30)))
-              await new Promise(resolve => setTimeout(resolve, wait * 1000))
-              continue
-            }
-            if (!rr.ok) {
-              throw new CoordinatorError(`Chunk ${idx + 1}/${chunks} failed (HTTP ${rr.status}).`, rr.status, await errorDetail(rr))
-            }
-            break
           } catch (e) {
-            if (e instanceof CoordinatorError && e.status === 413) throw e
-            attempt += 1
-            if (attempt > 4) throw e
-            await new Promise(resolve => setTimeout(resolve, Math.min(30000, 1000 * 2 ** attempt)))
+            if (e?.name === 'AbortError') throw e
+            err = e
           }
+          if (rr?.status === 413) {
+            if (chunkSize > 8 * 1024 * 1024) { shrink = true; break }
+            throw new CoordinatorError('Chunk too large even at minimum chunk size.', 413, await errorDetail(rr))
+          }
+          if (rr?.ok) break
+          const failed = async () => rr
+            ? new CoordinatorError(`Chunk ${idx + 1}/${chunks} failed (HTTP ${rr.status}).`, rr.status, await errorDetail(rr))
+            : new CoordinatorError(`Cannot reach ${this.server}: ${err?.message || err}`)
+          // 404 and 409 mean the coordinator dropped or closed this upload, so another try cannot help.
+          if (rr && !BUSY.has(rr.status) && rr.status !== 408) throw await failed()
+          const wait = rr?.status === 429 ? 30000 : Math.min(30000, 1000 * 2 ** attempt)
+          if (Date.now() + wait > chunkDeadline) throw await failed()
+          opts.onProgress?.({ phase: 'retry', status: rr ? rr.status : 0, waitS: wait / 1000 })
+          await sleep(wait)
         }
         if (shrink) break
         opts.onProgress?.({
@@ -290,23 +330,35 @@ class Coordinator {
         continue
       }
       opts.onProgress?.({ phase: 'finalize', loaded: bytes.byteLength, total: bytes.byteLength, chunks, index: chunks })
-      const finalizeRes = await fetch(`${this.server}/fl/submit/finalize`, {
+      // One 15 minute budget for the whole finalize, every post and poll included.
+      const deadline = Date.now() + UPLOAD_BUDGET_MS
+      const left = () => Math.max(0, deadline - Date.now())
+      const finalize = () => this._whileBusy(() => fetch(`${this.server}/fl/submit/finalize`, {
         method: 'POST',
         headers: { ...this.headers(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ uploadId, async: true, taskId: meta.taskId }),
-      })
-      let resultRes = finalizeRes
-      if (finalizeRes.status === 202) {
-        for (let i = 0; i < 120; i++) {
-          await new Promise(resolve => setTimeout(resolve, 5000))
-          const statusRes = await fetch(
-            `${this.server}/fl/submit/status?uploadId=${encodeURIComponent(uploadId)}&taskId=${encodeURIComponent(meta.taskId || '')}`,
-            { headers: this.headers() },
-          )
-          if (statusRes.status === 202) continue
-          resultRes = statusRes
-          break
+      }), left(), opts)
+      const statusUrl = `${this.server}/fl/submit/status?uploadId=${encodeURIComponent(uploadId)}&taskId=${encodeURIComponent(meta.taskId || '')}`
+      let resultRes = await finalize()
+      // 202 means the coordinator is still checking the delta.
+      for (let n = 0; resultRes.status === 202;) {
+        if (Date.now() >= deadline) {
+          throw new CoordinatorError('No answer from the coordinator about this delta after 15 minutes, it may still count.', 202)
         }
+        await sleep(5000)
+        resultRes = await this._whileBusy(() => fetch(statusUrl, { headers: this.headers() }), left(), opts, STATUS_BUSY)
+        if (resultRes.status !== 503 && resultRes.status !== 429) continue
+        // A stored 503 or 429 means the check gave up for now, as no upload slot came free or the
+        // minimum training time was not met yet. The coordinator reopened the upload, and only a new
+        // post runs the check again. Every other answer is final, like on the desktop. A round that
+        // ended closed the upload, a 400 Finalize failed is a crash the same delta would most likely
+        // hit again, and after a 500 the upload stays marked as finalizing so a new post only gets 202.
+        if (/round_ended_during_upload|stale_round/.test(await errorDetail(resultRes.clone()))) break
+        const wait = backoffMs(n++)
+        if (Date.now() + wait > deadline) break
+        opts.onProgress?.({ phase: 'retry', status: resultRes.status, waitS: wait / 1000 })
+        await sleep(wait)
+        resultRes = await finalize()
       }
       if (!resultRes.ok) {
         throw new CoordinatorError(`Chunked upload finalize failed (HTTP ${resultRes.status}).`, resultRes.status, await errorDetail(resultRes))
@@ -325,12 +377,19 @@ class Coordinator {
         'Content-Type': 'application/octet-stream',
         'Content-Encoding': 'gzip',
       }
-      const r = await fetch(`${this.server}/fl/submit`, { method: 'POST', headers, body })
-      if (r.ok) {
+      let r = null
+      try {
+        r = await fetch(`${this.server}/fl/submit`, { method: 'POST', headers, body })
+      } catch (e) {
+        // No answer, so try the chunked path below. If the delta did land, its finalize answers that the
+        // coordinator already has it. When that delta completed the pool, init answers 403 instead.
+        if (e?.name === 'AbortError') throw e
+      }
+      if (r?.ok) {
         opts.onProgress?.({ phase: 'finalize', loaded: body.byteLength, total: body.byteLength, chunks: 1, index: 1 })
         try { return await r.json() } catch { return {} }
       }
-      if (![413, 429, 500, 502, 503, 504, 524].includes(r.status)) {
+      if (r && r.status !== 413 && !BUSY.has(r.status)) {
         throw new CoordinatorError(`Delta upload failed (HTTP ${r.status}).`, r.status, await errorDetail(r))
       }
     }
@@ -368,23 +427,30 @@ class Coordinator {
   async pollTask(opts = {}) {
     const signal = opts.signal
     const intervalMs = opts.intervalMs || 3000
+    let down = 0
     while (!signal?.aborted) {
-      let r
+      let r = null
       try {
         r = await fetch(`${this.server}/fl/task?format=fp32&skip_weights=true`, {
-          headers: this.headers(), signal,
+          headers: this.headers(), signal: withTimeout(signal, 30000),
         })
       } catch (e) {
-        if (e.name === 'AbortError') throw e
-        throw new CoordinatorError(`Cannot reach ${this.server}: ${e.message}`)
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       }
+      // A dropped connection or a busy coordinator is not the end of the wait, so try again later.
+      if (!r || BUSY.has(r.status)) {
+        opts.onWait?.({ fill: 0, size: 0, message: r ? `Coordinator busy (HTTP ${r.status})` : 'Coordinator not reachable' })
+        await sleep(backoffMs(down++), signal)
+        continue
+      }
+      down = 0
       if (r.status === 401) throw new CoordinatorError('Sign in again.', 401, await errorDetail(r))
       if (r.status === 403) throw new CoordinatorError('Coordinator rejected this browser.', 403, await errorDetail(r), 'forbidden')
       if (r.status === 426) {
         const detail = await errorDetail(r)
         throw new CoordinatorError(`Update required: ${detail}`, 426, detail, 'update_required')
       }
-      if (!r.ok && ![429, 503, 504].includes(r.status)) {
+      if (!r.ok) {
         throw new CoordinatorError(`Task request failed (HTTP ${r.status}).`, r.status, await errorDetail(r))
       }
       const ct = (r.headers.get('content-type') || '').toLowerCase()
@@ -404,11 +470,6 @@ class Coordinator {
           continue
         }
         return md
-      }
-      if (r.status === 429 || r.status === 503 || r.status === 504) {
-        opts.onWait?.({ fill: 0, size: 0, message: `Coordinator busy (HTTP ${r.status})` })
-        await sleep(intervalMs, signal)
-        continue
       }
       throw new CoordinatorError('Unexpected task response from coordinator.', r.status, await errorDetail(r))
     }

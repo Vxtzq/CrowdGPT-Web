@@ -321,6 +321,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       })
       const resp = await client.submitDelta(file.bytes, file.header, {
         onProgress(p) {
+          if (p?.phase === 'retry') {
+            ui()?.update({ log: `Coordinator busy (${p.status ? `HTTP ${p.status}` : 'no answer'}), trying again in ${p.waitS} s.` })
+            return
+          }
           const phase = p?.phase || 'upload'
           const total = Number(p?.total || 0)
           const rawPct = total > 0 ? Math.round(100 * Number(p?.loaded || 0) / total) : 0

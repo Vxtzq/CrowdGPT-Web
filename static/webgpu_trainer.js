@@ -326,6 +326,9 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       // An error from the last steps can still be on its way. Wait for it, so that no delta is
       // built from weights the GPU did not really update.
       if (typeof gpu.settleGpuError === 'function') await gpu.settleGpuError()
+      // The delta needs only the Engram rows as they started and the trained table, and on a
+      // long task the Engram moments hold about 2.8 GB, so they go first.
+      optimizer.dropEngramMoments?.()
       const file = await D.buildDeltaBundle(kernels, weights, optimizer, meta, {
         steps: state.step,
         optimizerSteps: desktop ? state.applied : state.step,

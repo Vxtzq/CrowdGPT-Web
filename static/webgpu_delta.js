@@ -460,13 +460,13 @@ async function readGpuSlice(device, buffer, byteOffset, byteLength) {
   }
 }
 
-async function readBf16Rows(device, buffer, rowIds, dim) {
+// Reads whole bf16 rows of a GPU table 8 MB at a time and hands each one to fn(id, bits) in the
+// order given. bits is only valid during the call.
+async function forEachBf16Row(device, buffer, rowIds, dim, fn) {
   const rowBytes = dim * 2
   const chunkRows = Math.max(1, Math.floor((8 * 1024 * 1024) / rowBytes))
-  const result = new Map()
   for (let start = 0; start < rowIds.length; start += chunkRows) {
-    const ids = rowIds.slice(start, start + chunkRows)
-    const rows = ids.length
+    const rows = Math.min(chunkRows, rowIds.length - start)
     const bytesLen = rows * rowBytes
     const stage = device.createBuffer({
       size: Math.max(4, Math.ceil(bytesLen / 4) * 4),
@@ -475,24 +475,26 @@ async function readBf16Rows(device, buffer, rowIds, dim) {
     try {
       const enc = device.createCommandEncoder()
       for (let i = 0; i < rows; i++) {
-        const offset = Number(ids[i]) * rowBytes
+        const offset = Number(rowIds[start + i]) * rowBytes
         enc.copyBufferToBuffer(buffer, offset, stage, i * rowBytes, rowBytes)
       }
       device.queue.submit([enc.finish()])
       await stage.mapAsync(GPUMapMode.READ)
-      const bytes = new Uint8Array(stage.getMappedRange()).slice(0, bytesLen)
-      const view = new Uint16Array(bytes.buffer, bytes.byteOffset, rows * dim)
-      for (let r = 0; r < rows; r++) {
-        const row = new Float32Array(dim)
-        const base = r * dim
-        for (let d = 0; d < dim; d++) row[d] = bf16Lut[view[base + d]]
-        result.set(Number(ids[r]), row)
-      }
+      const view = new Uint16Array(stage.getMappedRange(), 0, rows * dim)
+      for (let r = 0; r < rows; r++) fn(Number(rowIds[start + r]), view.subarray(r * dim, (r + 1) * dim))
     } finally {
       try { stage.unmap() } catch {}
       stage.destroy()
     }
   }
+}
+async function readBf16Rows(device, buffer, rowIds, dim) {
+  const result = new Map()
+  await forEachBf16Row(device, buffer, rowIds, dim, (id, bits) => {
+    const row = new Float32Array(dim)
+    for (let d = 0; d < dim; d++) row[d] = bf16Lut[bits[d]]
+    result.set(id, row)
+  })
   return result
 }
 
@@ -720,26 +722,58 @@ async function computeSpk3Delta(kernels, weights, baseUrl, opts = {}) {
   return { block: out, pairs: [], entries, total: layout.size, controls: totalControls, chunks: nChunks }
 }
 
-async function computeEngramDelta(kernels, engramStore, baseRows, dim, opts = {}) {
-  if (!engramStore || !baseRows || !baseRows.size) {
-    return { indices: new Uint32Array(0), rowBytes: engramQ4RowBytes(dim), data: new Uint8Array(0), covered: 0 }
+// The starting value of a row, from the optimizer's bf16 slots or from a Map of float rows.
+function engramBaseReader(baseRows, dim) {
+  if (typeof baseRows.baseBits === 'function') {
+    return (id, out) => { const b = baseRows.baseBits(id); for (let d = 0; d < dim; d++) out[d] = bf16Lut[b[d]] }
   }
-  const rowIds = [...baseRows.keys()]
-  const current = await readBf16Rows(kernels.device, engramStore.buffer, rowIds, dim)
-  const entries = new Map()
-  for (const id of rowIds) {
-    const base = baseRows.get(id)
-    const cur = current.get(id)
-    const diff = new Float32Array(dim)
+  return (id, out) => { const b = baseRows.get(id); for (let d = 0; d < dim; d++) out[d] = b[d] }
+}
+// Two passes keep the memory small. The first reads every touched row and keeps only the mass of
+// each row that changed, the second reads again just the rows that are sent. Nothing trains in
+// between, so both see the same table, and the result is what encodeEngramDelta gives.
+async function computeEngramDelta(kernels, engramStore, baseRows, dim, opts = {}) {
+  const empty = () => ({ indices: new Uint32Array(0), rowBytes: engramQ4RowBytes(dim), data: new Uint8Array(0), covered: 0 })
+  if (!engramStore || !baseRows || !baseRows.size) return empty()
+  const baseOf = engramBaseReader(baseRows, dim)
+  const rowIds = Uint32Array.from(baseRows.keys())
+  const base = new Float32Array(dim)
+  const diff = new Float32Array(dim)
+  const changed = []
+  const massList = []
+  await forEachBf16Row(kernels.device, engramStore.buffer, rowIds, dim, (id, bits) => {
+    baseOf(id, base)
     let any = false
     for (let d = 0; d < dim; d++) {
-      const v = cur[d] - base[d]
+      const v = bf16Lut[bits[d]] - base[d]
       diff[d] = v
       if (v !== 0) any = true
     }
-    if (any) entries.set(id, diff)
+    if (!any) return
+    let m = 0
+    for (let d = 0; d < dim; d++) m += Math.abs(diff[d])
+    if (!Number.isFinite(m)) throw nonFinite(`Engram row ${id}`)
+    changed.push(id)
+    massList.push(m)
+  })
+  if (!changed.length) return empty()
+  const sel = selectEngramRows(Float32Array.from(massList), opts.maxFrac ?? 0.10, opts.massFrac ?? 0.995, opts.tableRows)
+  if (!sel.indices.length) return empty()
+  const indices = Uint32Array.from(sel.indices, i => changed[i])
+  const flat = new Float32Array(indices.length * dim)
+  let r = 0
+  await forEachBf16Row(kernels.device, engramStore.buffer, indices, dim, (id, bits) => {
+    baseOf(id, base)
+    const off = r * dim
+    for (let d = 0; d < dim; d++) flat[off + d] = bf16Lut[bits[d]] - base[d]
+    r += 1
+  })
+  return {
+    indices,
+    rowBytes: engramQ4RowBytes(dim),
+    data: engramQ4EncodeRows(flat, indices.length, dim),
+    covered: sel.covered,
   }
-  return encodeEngramDelta(entries, dim, opts)
 }
 
 async function buildDeltaBundle(kernels, weights, optimizer, meta, opts = {}) {
@@ -869,6 +903,7 @@ window.CrowdGPTWebGPUDelta = {
   engramQ4EncodeRows,
   encodeEngramDelta,
   readBf16Rows,
+  forEachBf16Row,
   openSafetensorsData,
   computeDenseDelta,
   computeEngramDelta,

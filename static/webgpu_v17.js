@@ -605,6 +605,7 @@ if (K && !K.prototype._v17Patched) {
     return out
   }
   K.prototype.v17SoftmaxInPlace = async function(buf, rows, cols) {
+    this._checkRowWidth('v1.7 attention softmax', cols, 4096)
     const g = rowGrid(rows)
     const p = this._uniform([[0, 'u32', rows], [4, 'u32', cols], [8, 'u32', g[0]], [12, 'u32', 0]], 16)
     await this._run('v17_softmax_ip', [p, buf], g)
@@ -612,6 +613,7 @@ if (K && !K.prototype._v17Patched) {
     return buf
   }
   K.prototype.v17SoftmaxBackwardInPlace = async function(probs, dprobs, rows, cols) {
+    this._checkRowWidth('v1.7 attention softmax backward', cols, 4096)
     const g = rowGrid(rows)
     const p = this._uniform([[0, 'u32', rows], [4, 'u32', cols], [8, 'u32', g[0]], [12, 'u32', 0]], 16)
     await this._run('v17_softmax_b_ip', [p, probs, dprobs], g)
@@ -727,6 +729,17 @@ function rawF32(kernels, store, name, length) {
   if (m.has(name)) return m.get(name)
   return null
 }
+// Embedding rows for these ids, plus the shift the trainer keeps when embShared is below 1. The
+// desktop takes (1 - embShared) of each step's change of the row mean off every row, so its
+// next forward looks up rows that already moved by that much (training/guard.py).
+async function shiftedEmbedding(kernels, store, ids, wte, rows, dim) {
+  const e = await kernels.embeddingBf16(ids, wte, rows, dim)
+  const shift = store?._embShift
+  if (!shift) return e
+  const out = await kernels.v17Bias(e, shift, rows, dim)
+  e.destroy()
+  return out
+}
 async function readBf16Values(kernels, store, name, shape) {
   const view = store.viewModel(name)
   const len = shape.reduce((a, b) => a * b, 1)
@@ -811,7 +824,7 @@ async function forward(kernels, weights, opts = {}) {
   if (ids.length !== tokens || targets.length !== tokens) throw new Error('input/target size mismatch')
   const idsTensor = kernels.u32Tensor(ids)
   const wte = modelStore.viewModel('embed_tokens.weight')
-  let x = await kernels.embeddingBf16(idsTensor, wte, tokens, dim)
+  let x = await shiftedEmbedding(kernels, modelStore, idsTensor, wte, tokens, dim)
   const cache = opts.returnCache ? { batch, seq, tokens, ids: Array.from(ids), targets: Array.from(targets), layers: [], _alive: [] } : null
   const keep = t => { if (cache && t) cache._alive = (cache._alive || []).concat([t]); return t }
   const [cos, sin] = ropeTablesV17(kernels, hd, seq, cfg.ropeTheta || 50000)
@@ -1045,29 +1058,9 @@ async function forward(kernels, weights, opts = {}) {
     }
     return sum / rows
   }
-  let loss = await ceMean(xe, tokens, targets, cfg.zLossWeight || 0, true)
-  if ((cfg.mtpWeight || 0) > 0 && seq > 1) {
-    const rows = seq - 1
-    const hMtp = kernels.viewF32(xe, 0, [rows, dim])
-    const nextIds = kernels.u32Tensor(ids.subarray(1))
-    const nextEmb = await kernels.embeddingBf16(nextIds, wte, rows, dim)
-    nextIds.destroy()
-    const nhg = await normGamma(kernels, modelStore, 'mtp_head.norm_h.weight', dim)
-    const neg = await normGamma(kernels, modelStore, 'mtp_head.norm_e.weight', dim)
-    const nhOut = await kernels.v17RmsNorm(hMtp, nhg, rows, dim, eps)
-    const neOut = await kernels.v17RmsNorm(nextEmb, neg, rows, dim, eps)
-    nextEmb.destroy()
-    const fused = await kernels.v17Concat(nhOut, neOut, rows, dim)
-    nhOut.destroy(); neOut.destroy()
-    const proj = await kernels.matmulBf16B(fused, modelStore.viewModel('mtp_head.proj.weight'), rows, dim, 2 * dim, { transposeB: true })
-    fused.destroy()
-    const plus = await kernels.add(hMtp, proj); proj.destroy()
-    const og = await normGamma(kernels, modelStore, 'mtp_head.out_norm.weight', dim)
-    const mtpHidden = await kernels.v17RmsNorm(plus, og, rows, dim, eps); plus.destroy()
-    const mtpLoss = await ceMean(mtpHidden, rows, targets.subarray(1), 0)
-    mtpHidden.destroy()
-    loss += (cfg.mtpWeight || 0) * mtpLoss
-  }
+  // The desktop reports the plain next-token CE, so that is the loss shown here and sent with the
+  // delta. The z-loss and the MTP head only shape the gradients, and backward works those out itself.
+  const loss = await ceMean(xe, tokens, targets, 0, true)
   const result = { loss, lossValues: Array.from({ length: tokens }, () => loss / tokens), predictions: predictions || [] }
   if (cache) {
     cache.cos = cos; cache.sin = sin
@@ -1086,6 +1079,6 @@ async function forward(kernels, weights, opts = {}) {
 }
 window.CrowdGPTWebGPUV17 = {
   forward, SHADERS, readBf16Values, vecF32, scalarBf16, ropeTablesV17, engramHashes,
-  normGamma, loopFilmGamma, linearGrid, rowGrid,
+  normGamma, loopFilmGamma, linearGrid, rowGrid, shiftedEmbedding,
 }
 }

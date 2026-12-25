@@ -343,6 +343,16 @@ async function streamSafetensorsToParamBuffers(backend, response, layout, expect
           state.remainder = concatBytes(state.remainder, part)
           state.received += part.length
           pos += take
+          // This part can end the tensor (an odd-sized one), and then nothing below would close it.
+          if (state.received === paramBytes) {
+            const padded = new Uint8Array(4)
+            padded.set(state.remainder)
+            device.queue.writeBuffer(entry.buffer, state.gpuWritten, padded)
+            state.remainder = new Uint8Array(0)
+            state.paramIdx += 1
+            state.received = 0
+            state.gpuWritten = 0
+          }
           continue
         }
         const word = new Uint8Array(4)

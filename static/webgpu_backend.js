@@ -1,6 +1,23 @@
 /* WebGPU backend for the browser trainer.
    Always fp32: no optional shader-f16 feature is requested, and no bf16 type exists in WGSL. */
 {
+const tr = (key, vars) => window.CrowdGPTI18N ? window.CrowdGPTI18N.t(key, vars)
+  : String(key).replace(/\{(\w+)\}/g, (_, k) => vars && vars[k] !== undefined ? vars[k] : `{${k}}`)
+function gpuErrorKind(err) {
+  if (typeof GPUOutOfMemoryError === 'function' && err instanceof GPUOutOfMemoryError) return 'out-of-memory'
+  if (typeof GPUValidationError === 'function' && err instanceof GPUValidationError) return 'validation'
+  return 'internal'
+}
+// The error a step throws once the device reported one. It says what to do, and keeps the
+// browser's own text for anything that is not out of memory.
+function gpuErrorException(rec) {
+  const text = rec.kind === 'out-of-memory'
+    ? tr('The GPU ran out of memory. Lower the VRAM budget or close other apps that use the GPU, then start again.')
+    : tr('WebGPU reported an error ({message}).', { message: rec.message })
+  const e = new Error(text)
+  e.gpuError = rec
+  return e
+}
 const WebGpuBackend = {
   async init(opts = {}) {
     if (!('gpu' in navigator)) throw new Error('WebGPU is not available in this browser.')
@@ -35,6 +52,22 @@ const WebGpuBackend = {
         window.dispatchEvent(new CustomEvent('crowdgpt-gpu-lost', { detail: { message } }))
       })
     } catch {}
+    // Out-of-memory and validation errors do not throw in WebGPU. The buffer or command is just
+    // invalid and the error comes here later. Keep the first one until a new run clears it, so
+    // the trainer can stop instead of training on buffers that do not exist.
+    const gpuErrors = { first: null }
+    const onGpuError = ev => {
+      if (gpuErrors.first) return
+      const err = ev?.error
+      const raw = String(err?.message || '').replace(/\s+/g, ' ').trim()
+      gpuErrors.first = { kind: gpuErrorKind(err), message: (raw || 'unknown error').slice(0, 300) }
+      console.error('WebGPU error:', err)
+    }
+    try {
+      if (typeof device.addEventListener === 'function') device.addEventListener('uncapturederror', onGpuError)
+      else device.onuncapturederror = onGpuError
+    } catch {}
+    const checkGpuError = () => { if (gpuErrors.first) throw gpuErrorException(gpuErrors.first) }
     const limits = adapter.limits
     const vram = { allocated: 0, peak: 0, buffers: 0 }
     const rawCreateBuffer = device.createBuffer.bind(device)
@@ -81,6 +114,18 @@ const WebGpuBackend = {
       vramStats: vram,
       get vramUsedGb() { return vram.allocated / 1073741824 },
       get vramPeakGb() { return vram.peak / 1073741824 },
+      // { kind, message } of the first GPU error since clearGpuError(), or null.
+      get gpuError() { return gpuErrors.first },
+      clearGpuError() { gpuErrors.first = null },
+      checkGpuError,
+      // Waits for the queued work and its errors, then checks. Use it before trusting what the
+      // GPU did, for example before a delta is built from the weights.
+      async settleGpuError() {
+        try { await device.queue.onSubmittedWorkDone() } catch {}
+        // The error events of that work get a turn to come in before the check.
+        await new Promise(resolve => setTimeout(resolve, 0))
+        checkGpuError()
+      },
       createBuffer(bytesOrView, usage) {
         const view = bytesOrView instanceof ArrayBuffer ? new Uint8Array(bytesOrView) : bytesOrView
         const size = Math.ceil(Math.max(4, view.byteLength) / 4) * 4

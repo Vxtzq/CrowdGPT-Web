@@ -3,6 +3,17 @@
 const DEFAULT_LR = 1e-4
 const DEFAULT_STEPS = 20
 
+// Text for the page in the chosen language (i18n.js), or the English key without it.
+const tr = (key, vars) => window.CrowdGPTI18N
+  ? window.CrowdGPTI18N.t(key, vars)
+  : String(key).replace(/\{(\w+)\}/g, (_, k) => (vars && vars[k] !== undefined ? vars[k] : `{${k}}`))
+// A number written the way the page language does it.
+const fmtNum = (n, digits = 0) => {
+  const v = Number(n) || 0
+  try { return v.toLocaleString(document.documentElement.lang || 'en', { minimumFractionDigits: digits, maximumFractionDigits: digits }) }
+  catch { return v.toFixed(digits) }
+}
+
 function concatBatch(rows, tokens, seq) {
   const out = new Uint32Array(tokens * seq)
   for (let b = 0; b < rows.length; b++) out.set(rows[b], b * seq)
@@ -57,6 +68,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     applied: 0,
     skipped: 0,
     windowMicro: 0,
+    // A trainer runs one task. After the upload, a failure or Reset, it is spent, and the page
+    // asks the coordinator for a new task (with freshly loaded weights) on the next Start.
+    spent: false,
+    uploading: false,
   }
   let acc = null
   const dropAcc = () => {
@@ -64,12 +79,37 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
     acc = null
     state.windowMicro = 0
   }
+  // With embShared below 1 the desktop takes (1 - embShared) of each optimizer step's change of
+  // the embedding row mean off every row (training/guard.py). The trainer keeps that offset as one
+  // vector that the forward adds to the rows it looks up. The delta takes the same share of the
+  // mean off at the end, so only the training in between changes.
+  const embBeta = desktop && window.CrowdGPTWebGPUDelta?.embSharedBeta ? window.CrowdGPTWebGPUDelta.embSharedBeta(meta) : 1
+  let embBase = null
+  const pendingShifts = []
+  const embStore = () => (weights && (weights.model || weights)) || null
+  const embMean = () => kernels.columnMeanBf16(embStore().viewModel('embed_tokens.weight'), config.vocabSize, config.dim)
+  const setEmbShift = (vec) => {
+    const store = embStore()
+    if (!store) return
+    const old = store._embShift
+    if (vec) store._embShift = vec
+    else delete store._embShift
+    if (!old) return
+    if (!vec && state.busy) pendingShifts.push(old)
+    else { try { old.destroy() } catch {} }
+  }
+  const updateEmbShift = async () => {
+    if (!embBase) return
+    const mean = await embMean()
+    const shift = new Float32Array(config.dim)
+    for (let c = 0; c < shift.length; c++) shift[c] = -(1 - embBeta) * (mean[c] - embBase[c])
+    setEmbShift(kernels.tensor(shift, [config.dim]))
+  }
   let optimizer = null
   let tokenizer = null
   let ticker = 0
   let stepStartedAt = 0
   let generation = 0
-  const pendingOptimizers = []
   const disposeOptimizer = async (opt, report = false) => {
     if (!opt || typeof opt.destroy !== 'function') return
     const before = Number(gpu.vramUsedGb || 0)
@@ -93,6 +133,13 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   const yieldUi = () => {
     if (document.visibilityState !== 'visible') return Promise.resolve()
     return new Promise(resolve => setTimeout(resolve, 0))
+  }
+  // The device reports out-of-memory and validation errors as events (webgpu_backend.js), and
+  // the work that hit one is dropped. So a step with an error must not count, and no delta may
+  // be built from it. Reading the flag costs nothing, so it is checked a few times per step.
+  const checkGpu = () => { if (typeof gpu.checkGpuError === 'function') gpu.checkGpuError() }
+  const dropCache = cache => {
+    try { (desktop ? window.CrowdGPTWebGPUV17?.destroyCache : window.CrowdGPTWebGPUForward?.destroyCache)?.(cache) } catch {}
   }
 
   const snapshot = (extra = {}) => ({
@@ -123,6 +170,10 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   async function stepOnce() {
     if (!dataset || typeof dataset.getBatch !== 'function') throw new Error('No dataset loaded for training.')
     const myGeneration = generation
+    // Only a live step fails on a GPU error. A step that Reset cancelled can hit errors on
+    // buffers that were freed under it, and it just ends.
+    const gpuCheck = () => { if (myGeneration === generation) checkGpu() }
+    gpuCheck()
     const batch = dataset.getBatch(state.step, rowsPerStep)
     const rows = batch?.input || []
     if (!rows.length) throw new Error('Dataset returned an empty batch.')
@@ -163,12 +214,22 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         capturePredictions: r === passes - 1, chunkBytes,
         cacheLogits, logitsBudgetBytes,
       })
+      if (myGeneration !== generation) {
+        try { (desktop ? window.CrowdGPTWebGPUV17?.destroyCache : window.CrowdGPTWebGPUForward?.destroyCache)?.(f.cache) } catch {}
+        return { cancelled: true }
+      }
+      // Free the activations of a pass that hit an error before the step stops.
+      if (gpu.gpuError && myGeneration === generation) {
+        dropCache(f.cache)
+        checkGpu()
+      }
       if (r === 0) phaseLog('Forward pass done; starting backward.')
       if (desktop && !acc) acc = { grads: {}, wteRows: new Map(), engramRows: new Map() }
       const b = await window.CrowdGPTWebGPUForward.backward(kernels, weights, f.cache, {
         config, yield: yieldUi, chunkBytes,
         ...(desktop ? { grads: acc.grads, wteRows: acc.wteRows, engramRows: acc.engramRows } : {}),
       })
+      gpuCheck()
       lossTotal += f.loss
       if (!desktop) {
         phaseLog('Backward pass done; updating weights.')
@@ -181,6 +242,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       if (state.windowMicro >= accumSteps || state.step + 1 >= state.totalSteps) {
         phaseLog('Backward pass done; updating weights.')
         const lrScale = warmupSteps > 0 ? Math.min(1, (state.applied + 1) / warmupSteps) : 1
+        if (embBeta < 1 && !embBase) embBase = await embMean()
         const res = await opt.step(acc.grads, acc.wteRows, acc.engramRows, {
           config, lr, yield: yieldUi, desktop: true, clipNorm: 1, lrScale,
           gradScale: 1 / (rows.length * state.windowMicro),
@@ -190,23 +252,28 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         if (myGeneration !== generation) return { cancelled: true }
         if (res.skipped) {
           state.skipped += 1
-          window.CrowdGPTBrowserTrainer?.update({ log: `Non-finite gradients at step ${state.step + 1}: optimizer step skipped (${state.skipped}/${NONFINITE_LIMIT}).` })
+          window.CrowdGPTBrowserTrainer?.update({ log: tr('Non-finite gradients at step {n}, optimizer step skipped ({skipped}/{limit}).', { n: state.step + 1, skipped: state.skipped, limit: NONFINITE_LIMIT }) })
           if (state.skipped >= NONFINITE_LIMIT) throw new Error('Too many non-finite gradient steps.')
         } else {
           state.applied += 1
+          if (embBeta < 1) await updateEmbShift()
         }
       }
     }
+    gpuCheck()
     const dt = Math.max(1e-3, (performance.now() - t0) / 1000)
     state.step += 1
     state.elapsed += dt
     stepStartedAt = 0
     state.tokensProcessed += tokens
     const loss = lossTotal / passes
-    state.lossSum += loss
-    state.lossSq += loss * loss
-    state.lossCount += 1
-    state.lastLoss = loss
+    // Like the desktop, a step whose loss is NaN or Inf stays out of what the delta reports.
+    if (Number.isFinite(loss)) {
+      state.lossSum += loss
+      state.lossSq += loss * loss
+      state.lossCount += 1
+      state.lastLoss = loss
+    }
     const point = { step: state.step, loss }
     const tps = tokens / dt
     if (client) {
@@ -241,20 +308,27 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
   }
 
   async function uploadDelta() {
-    if (state.uploaded || !optimizer || !client || !window.CrowdGPTWebGPUDelta) return
+    if (state.uploaded) return 'sent'
+    if (!optimizer || !client || !window.CrowdGPTWebGPUDelta) return 'failed'
     const D = window.CrowdGPTWebGPUDelta
-    const count = Math.max(1, state.lossCount)
-    const mean = state.lossSum / count
-    const variance = Math.max(0, state.lossSq / count - mean * mean)
+    const count = state.lossCount
+    const mean = count ? state.lossSum / count : NaN
+    const variance = count ? Math.max(0, state.lossSq / count - mean * mean) : 0
     const ui = () => window.CrowdGPTBrowserTrainer
     ui()?.showProgress?.({
-      kicker: 'Finishing task',
-      title: 'Building sparse delta',
-      detail: 'Packing your training progress for the coordinator...',
+      kicker: tr('Finishing task'),
+      title: tr('Building sparse delta'),
+      detail: tr('Packing your training progress for the coordinator...'),
       pct: 0,
     })
-    ui()?.update?.({ log: 'Building sparse delta…' })
+    ui()?.update?.({ log: tr('Building sparse delta…') })
     try {
+      // An error from the last steps can still be on its way. Wait for it, so that no delta is
+      // built from weights the GPU did not really update.
+      if (typeof gpu.settleGpuError === 'function') await gpu.settleGpuError()
+      // The delta needs only the Engram rows as they started and the trained table, and on a
+      // long task the Engram moments hold about 2.8 GB, so they go first.
+      optimizer.dropEngramMoments?.()
       const file = await D.buildDeltaBundle(kernels, weights, optimizer, meta, {
         steps: state.step,
         optimizerSteps: desktop ? state.applied : state.step,
@@ -271,25 +345,34 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           if (!p || !p.total) return
           const pct = Math.min(95, Math.round(100 * Number(p.loaded || 0) / Number(p.total)))
           ui()?.updateProgress?.({
-            kicker: 'Finishing task',
-            title: 'Building sparse delta',
-            detail: `${pct}% of the model compared`,
+            kicker: tr('Finishing task'),
+            title: tr('Building sparse delta'),
+            detail: tr('{pct}% of the model compared', { pct }),
             pct,
           })
         },
       })
-      const mb = (file.bytes.length / 1048576).toFixed(2)
+      const mb = fmtNum(file.bytes.length / 1048576, 2)
       ui()?.update({
-        log: `Uploading sparse delta (${mb} MB, ${file.header.baseCount.toLocaleString('en-US')} entries)…`,
+        log: tr('Uploading sparse delta ({mb} MB, {entries} entries)…', { mb, entries: fmtNum(file.header.baseCount) }),
       })
       ui()?.updateProgress?.({
-        kicker: 'Finishing task',
-        title: 'Uploading sparse delta',
-        detail: `Sending ${mb} MB to the coordinator...`,
+        kicker: tr('Finishing task'),
+        title: tr('Uploading sparse delta'),
+        detail: tr('Sending {mb} MB to the coordinator...', { mb }),
         pct: 0,
       })
+      checkGpu()
       const resp = await client.submitDelta(file.bytes, file.header, {
         onProgress(p) {
+          if (p?.phase === 'retry') {
+            ui()?.update({
+              log: p.status
+                ? tr('Coordinator busy (HTTP {status}), trying again in {s} s.', { status: p.status, s: p.waitS })
+                : tr('Coordinator busy (no answer), trying again in {s} s.', { s: p.waitS }),
+            })
+            return
+          }
           const phase = p?.phase || 'upload'
           const total = Number(p?.total || 0)
           const rawPct = total > 0 ? Math.round(100 * Number(p?.loaded || 0) / total) : 0
@@ -298,13 +381,13 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
           const chunks = Math.max(1, Number(p?.chunks || 1))
           const index = Math.min(Number(p?.index || 0), chunks)
           ui()?.updateProgress?.({
-            kicker: 'Finishing task',
-            title: finalizing ? 'Finalizing delta upload' : 'Uploading sparse delta',
+            kicker: tr('Finishing task'),
+            title: finalizing ? tr('Finalizing delta upload') : tr('Uploading sparse delta'),
             detail: initializing
-              ? `Preparing upload of ${mb} MB...`
+              ? tr('Preparing upload of {mb} MB...', { mb })
               : finalizing
-                ? 'Waiting for the coordinator to finish receiving your contribution...'
-                : `Sending ${mb} MB (${index}/${chunks})...`,
+                ? tr('Waiting for the coordinator to finish receiving your contribution...')
+                : tr('Sending {mb} MB ({index}/{chunks})...', { mb, index, chunks }),
             pct: finalizing ? 99 : initializing ? 0 : Math.min(98, rawPct),
           })
         },
@@ -312,72 +395,150 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
       state.uploaded = true
       const duplicate = resp && resp.duplicate
       ui()?.update({
-        log: duplicate ? `Delta not counted again (${resp.reason || 'duplicate'}).` : 'Delta submitted to the coordinator.',
+        log: duplicate ? tr('Delta not counted again ({reason}).', { reason: resp.reason || 'duplicate' }) : tr('Delta submitted to the coordinator.'),
       })
       ui()?.updateProgress?.({
-        kicker: 'Done',
-        title: 'Delta sent!',
-        detail: 'Your contribution is in. Thanks for training CrowdGPT in your browser!',
+        kicker: tr('Done'),
+        title: tr('Delta sent'),
+        detail: tr('Your delta is in. Thanks for training CrowdGPT.'),
         pct: 100,
       })
       setTimeout(() => ui()?.hideProgress?.(), 2200)
+      return duplicate ? 'duplicate' : 'sent'
     } catch (e) {
       ui()?.hideProgress?.()
+      if (e?.gpuError) window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: e.message } }))
       const detail = typeof e?.detail === 'string' ? e.detail : (e?.detail ? JSON.stringify(e.detail) : '')
-      window.CrowdGPTBrowserTrainer?.update({ log: `Delta upload failed: ${e.message}${detail ? ` ${detail}` : ''}` })
+      window.CrowdGPTBrowserTrainer?.update({ log: tr('Delta upload failed. {message}', { message: `${e.message}${detail ? ` ${detail}` : ''}` }) })
       console.error('Delta upload failed:', e)
+      return 'failed'
     }
+  }
+
+  // Frees the gradient accumulator and the optimizer once no step is in flight. It runs once,
+  // and released() hands its promise to the page.
+  let freeing = null
+  function releaseGpuState(report = false) {
+    if (!freeing) freeing = (async () => {
+      while (state.busy) await new Promise(resolve => setTimeout(resolve, 25))
+      dropAcc()
+      embBase = null
+      setEmbShift(null)
+      const opt = optimizer
+      optimizer = null
+      if (opt) await disposeOptimizer(opt, report)
+      else if (report) {
+        const message = window.CrowdGPTI18N
+          ? window.CrowdGPTI18N.t('Reset done; optimizer buffers were already free.')
+          : 'Reset done; optimizer buffers were already free.'
+        window.CrowdGPTBrowserTrainer?.update({ log: message })
+      }
+    })()
+    return freeing
+  }
+
+  // Ends this trainer's task without an upload (Reset, a closed task, a lost device).
+  async function retire(status, message) {
+    if (state.spent) return
+    generation += 1
+    state.running = false
+    state.paused = false
+    state.spent = true
+    window.CrowdGPTBrowserTrainer?.hideProgress?.()
+    client?.stopHeartbeat?.()
+    if (ticker) { clearInterval(ticker); ticker = 0 }
+    stepStartedAt = 0
+    if (status === 'idle') {
+      window.CrowdGPTBrowserTrainer?.update({
+        status: 'idle',
+        step: 0,
+        totalSteps: state.totalSteps,
+        elapsed: 0,
+        tps: 0,
+        loss: null,
+        predictions: [],
+        prompt: '',
+        points: [],
+        vram: Number(gpu.vramUsedGb || 0),
+        vramPeak: Number(gpu.vramPeakGb || 0),
+      })
+    } else {
+      window.CrowdGPTBrowserTrainer?.update({ status, tps: 0, ...(message ? { log: message } : {}) })
+    }
+    await releaseGpuState(status === 'idle')
   }
 
   async function loop() {
     if (state.busy) return
     state.busy = true
+    const myGeneration = generation
     let completed = false
+    let failed = null
     try {
       while (state.running && !state.paused && state.step < state.totalSteps) {
-        await stepOnce()
+        const r = await stepOnce()
+        if (r?.cancelled) break
         if (state.running && !state.paused && state.step < state.totalSteps && document.visibilityState === 'visible') {
           await new Promise(resolve => setTimeout(resolve, 0))
         }
       }
       if (state.running && !state.paused && state.step >= state.totalSteps) completed = true
     } catch (e) {
-      state.running = false
-      client?.stopHeartbeat?.()
-      window.CrowdGPTBrowserTrainer?.update({ status: 'paused' })
-      window.CrowdGPTBrowserTrainer?.update({ log: `Training failed: ${e.message}` })
-      window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: e.message || String(e) } }))
-      console.error('WebGPU training failed:', e)
+      // A step cancelled by Reset can throw on buffers freed under it, which is not a failure.
+      if (myGeneration === generation) failed = e
     } finally {
       state.busy = false
-      while (pendingOptimizers.length) disposeOptimizer(pendingOptimizers.shift(), true)
+      while (pendingShifts.length) { try { pendingShifts.shift().destroy() } catch {} }
+    }
+    if (failed) {
+      state.running = false
+      state.spent = true
+      client?.stopHeartbeat?.()
+      if (ticker) { clearInterval(ticker); ticker = 0 }
+      window.CrowdGPTBrowserTrainer?.update({ status: 'failed', tps: 0, log: tr('Training failed: {message}', { message: failed.message }) })
+      window.dispatchEvent(new CustomEvent('crowdgpt-training-failed', { detail: { message: failed.message || String(failed) } }))
+      console.error('WebGPU training failed:', failed)
+      await releaseGpuState()
+      return
     }
     if (completed) {
       state.running = false
+      state.uploading = true
       if (ticker) { clearInterval(ticker); ticker = 0 }
       window.CrowdGPTBrowserTrainer?.update({
-        status: 'done',
+        status: 'uploading',
         step: state.step,
         totalSteps: state.totalSteps,
         elapsed: state.elapsed,
         tps: 0,
-        log: 'WebGPU training task complete.',
+        log: tr('WebGPU training task complete.'),
       })
-      await uploadDelta()
+      const result = await uploadDelta()
       client?.stopHeartbeat?.()
+      state.uploading = false
+      state.spent = true
+      window.CrowdGPTBrowserTrainer?.update({ status: result === 'failed' ? 'failed' : 'done' })
+      await releaseGpuState()
     }
   }
 
   return {
     name: 'WebGPU trainer',
     precision: 'fp32',
+    get spent() { return state.spent },
+    get uploading() { return state.uploading },
+    // Resolves once a spent trainer has freed its optimizer and gradients. Its last step can
+    // still be running when Reset ends it, so the page waits for this before the next task.
+    released() { return freeing || Promise.resolve() },
     async start() {
-      if (state.running) return
+      if (state.running || state.spent) return
       while (state.busy) await new Promise(resolve => setTimeout(resolve, 50))
-      if (state.running) return
-      if (state.step >= state.totalSteps) await this.reset()
+      if (state.running || state.spent) return
       state.running = true
       state.paused = false
+      // A new run starts with a clean GPU error state. No older step is running at this point,
+      // and the page checked the weight load already.
+      gpu.clearGpuError?.()
       if (!state.startedAt) state.startedAt = performance.now()
       state.elapsed = 0
       window.CrowdGPTBrowserTrainer?.update({
@@ -395,7 +556,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         vramTotal: gpu.vramTotal || 12,
         precision: 'fp32',
         adapter: gpu.name,
-        log: 'WebGPU training started.',
+        log: tr('WebGPU training started.'),
       })
       if (!tokenizer && window.CrowdGPTWebGPUTokenizer) {
         const isV17 = config.v17 || window.CrowdGPTWebGPUModel.isV17Config(config)
@@ -427,7 +588,7 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         step: state.step,
         totalSteps: state.totalSteps,
         elapsed: state.elapsed,
-        log: 'WebGPU training paused.',
+        log: tr('WebGPU training paused.'),
       })
     },
     resume() {
@@ -438,57 +599,19 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
         step: state.step,
         totalSteps: state.totalSteps,
         elapsed: state.elapsed,
-        log: 'WebGPU training resumed.',
+        log: tr('WebGPU training resumed.'),
       })
       return loop()
     },
+    // Reset ends the task. The page then hands it back to the coordinator.
     async reset() {
-      generation += 1
-      state.running = false
-      state.paused = false
-      window.CrowdGPTBrowserTrainer?.hideProgress?.()
-      client?.stopHeartbeat?.()
-      if (ticker) { clearInterval(ticker); ticker = 0 }
-      stepStartedAt = 0
-      state.step = 0
-      state.elapsed = 0
-      state.startedAt = 0
-      state.lossSum = 0
-      state.lossSq = 0
-      state.lossCount = 0
-      state.lastLoss = null
-      state.tokensProcessed = 0
-      state.uploaded = false
-      state.applied = 0
-      state.skipped = 0
-      dropAcc()
-      let disposal = Promise.resolve()
-      if (optimizer) {
-        const opt = optimizer
-        optimizer = null
-        if (state.busy) pendingOptimizers.push(opt)
-        else disposal = disposeOptimizer(opt, true)
-      } else if (!state.busy) {
-        const message = window.CrowdGPTI18N
-          ? window.CrowdGPTI18N.t('Reset done; optimizer buffers were already free.')
-          : 'Reset done; optimizer buffers were already free.'
-        window.CrowdGPTBrowserTrainer?.update({ log: message })
-      }
-      window.CrowdGPTBrowserTrainer?.state &&
-        window.CrowdGPTBrowserTrainer.update({
-          status: 'idle',
-          step: 0,
-          totalSteps: state.totalSteps,
-          elapsed: 0,
-          tps: 0,
-          loss: null,
-          predictions: [],
-          prompt: '',
-          points: [],
-          vram: Number(gpu.vramUsedGb || 0),
-      vramPeak: Number(gpu.vramPeakGb || 0),
-        })
-      await disposal
+      if (state.uploading) return
+      await retire('idle')
+    },
+    // The coordinator closed the task or the device is gone. Stop without an upload.
+    async abandon(message) {
+      if (state.uploading) return
+      await retire('failed', message)
     },
   }
 }

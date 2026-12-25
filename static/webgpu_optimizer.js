@@ -1,5 +1,66 @@
 /* AdamW for the browser trainer: fp32 moments, packed bf16 weights, sparse engram rows. */
 {
+// Engram Adam state, kept the way the desktop keeps it (training/engram_adam.py). A row gets a slot
+// the first time it is touched, and its m, v and starting value sit in a few big blocks instead of
+// three small arrays per row. The starting value stays in bf16, which is exactly what the table
+// held, and the delta needs only that and the trained table.
+function createEngramSlots() {
+  const PER_BLOCK = 4096
+  let dim = 0
+  let slotOf = null
+  const slotMap = new Map()
+  const ids = []
+  const base = [], ms = [], vs = []
+  let moments = true
+  const f32 = new Float32Array(1)
+  const u32 = new Uint32Array(f32.buffer)
+  const view = (blocks, s) => {
+    const off = (s % PER_BLOCK) * dim
+    return blocks[Math.floor(s / PER_BLOCK)].subarray(off, off + dim)
+  }
+  const slot = id => (slotOf && id < slotOf.length) ? slotOf[id] : (slotMap.get(id) ?? -1)
+  return {
+    init(rowDim, tableRows) {
+      if (dim) return
+      dim = rowDim
+      if (tableRows > 0) slotOf = new Int32Array(tableRows).fill(-1)
+    },
+    get size() { return ids.length },
+    get hasMoments() { return moments },
+    keys() { return ids[Symbol.iterator]() },
+    has(id) { return slot(id) >= 0 },
+    slot,
+    add(id) {
+      const s = ids.length
+      if (s % PER_BLOCK === 0) {
+        base.push(new Uint16Array(PER_BLOCK * dim))
+        ms.push(new Float32Array(PER_BLOCK * dim))
+        vs.push(new Float32Array(PER_BLOCK * dim))
+      }
+      ids.push(id)
+      if (slotOf && id < slotOf.length) slotOf[id] = s
+      else slotMap.set(id, s)
+      return s
+    },
+    baseAt(s) { return view(base, s) },
+    mAt(s) { return view(ms, s) },
+    vAt(s) { return view(vs, s) },
+    baseBits(id) { const s = slot(id); return s < 0 ? undefined : view(base, s) },
+    get(id) {
+      const bits = this.baseBits(id)
+      if (!bits) return undefined
+      const row = new Float32Array(dim)
+      for (let d = 0; d < dim; d++) { u32[0] = bits[d] << 16; row[d] = f32[0] }
+      return row
+    },
+    dropMoments() { ms.length = 0; vs.length = 0; moments = false },
+    clear() {
+      ids.length = 0; base.length = 0; ms.length = 0; vs.length = 0
+      slotMap.clear(); slotOf = null; dim = 0
+    },
+  }
+}
+
 async function createOptimizer(kernels, weights, opts = {}) {
   const modelStore = weights.model || weights
   const engramStore = weights.engram || null
@@ -7,8 +68,7 @@ async function createOptimizer(kernels, weights, opts = {}) {
   const densePools = []
   let denseLayout = null
   const MOMENT_ALIGN = 256
-  const engramState = new Map()
-  const baseEngramRows = new Map()
+  const engram = createEngramSlots()
   let stepCount = 0
   function ensureDensePools(grads) {
     if (denseLayout) return
@@ -157,31 +217,37 @@ async function createOptimizer(kernels, weights, opts = {}) {
     }
 
     if (engramRows && engramRows.size && engramStore) {
+      if (!engram.hasMoments) throw new Error('The Engram moments were already let go, so this optimizer cannot step again.')
+      engram.init(engDim, Number(cfg.engramBuckets || 0))
       const table = engramStore.viewEngram()
-      const rowIds = []
+      const rowIds = new Uint32Array(engramRows.size)
       const gradsArr = new Float32Array(engramRows.size * engDim)
       let i = 0
       for (const [row, arr] of engramRows) {
-        rowIds.push(row)
+        rowIds[i] = row
         gradsArr.set(arr, i * engDim)
         i += 1
       }
       if (rowScale !== 1) for (let k = 0; k < gradsArr.length; k++) gradsArr[k] *= rowScale
-      const freshRows = rowIds.filter(id => !baseEngramRows.has(id))
-      if (freshRows.length && window.CrowdGPTWebGPUDelta) {
-        const base = await window.CrowdGPTWebGPUDelta.readBf16Rows(kernels.device, table.buffer, freshRows, engDim)
-        for (const [id, row] of base) baseEngramRows.set(id, row)
+      const freshRows = []
+      for (const id of rowIds) if (!engram.has(id)) freshRows.push(id)
+      if (freshRows.length) {
+        const D = window.CrowdGPTWebGPUDelta
+        if (!D?.forEachBf16Row) throw new Error('The delta module must be loaded before Engram rows are trained.')
+        // New rows get their slots in the order they were first seen, as in the desktop.
+        await D.forEachBf16Row(kernels.device, table.buffer, freshRows, engDim, (id, bits) => {
+          engram.baseAt(engram.add(id)).set(bits)
+        })
       }
+      // A new slot starts with m and v at zero, like a row that has no state yet.
       const mArr = new Float32Array(rowIds.length * engDim)
       const vArr = new Float32Array(rowIds.length * engDim)
       for (let r = 0; r < rowIds.length; r++) {
-        const st = engramState.get(rowIds[r])
-        if (st) {
-          mArr.set(st.m, r * engDim)
-          vArr.set(st.v, r * engDim)
-        }
+        const s = engram.slot(rowIds[r])
+        mArr.set(engram.mAt(s), r * engDim)
+        vArr.set(engram.vAt(s), r * engDim)
       }
-      const idTensor = kernels.u32Tensor(new Uint32Array(rowIds))
+      const idTensor = kernels.u32Tensor(rowIds)
       const gradTensor = kernels.tensor(gradsArr, [rowIds.length, engDim])
       const mTensor = kernels.tensor(mArr, [rowIds.length, engDim])
       const vTensor = kernels.tensor(vArr, [rowIds.length, engDim])
@@ -190,10 +256,9 @@ async function createOptimizer(kernels, weights, opts = {}) {
       const newM = await mTensor.read()
       const newV = await vTensor.read()
       for (let r = 0; r < rowIds.length; r++) {
-        engramState.set(rowIds[r], {
-          m: newM.slice(r * engDim, (r + 1) * engDim),
-          v: newV.slice(r * engDim, (r + 1) * engDim),
-        })
+        const s = engram.slot(rowIds[r])
+        engram.mAt(s).set(newM.subarray(r * engDim, (r + 1) * engDim))
+        engram.vAt(s).set(newV.subarray(r * engDim, (r + 1) * engDim))
       }
       idTensor.destroy()
       gradTensor.destroy()
@@ -218,17 +283,23 @@ async function createOptimizer(kernels, weights, opts = {}) {
     densePools.length = 0
     denseLayout = null
     denseState.clear()
-    engramState.clear()
-    baseEngramRows.clear()
+    engram.clear()
+  }
+
+  // The delta needs only the starting rows and the trained table, so the trainer lets the Engram
+  // moments go before it builds the delta. On a long task they take about 2.8 GB.
+  function dropEngramMoments() {
+    engram.dropMoments()
   }
 
   return {
     step,
     destroy,
+    dropEngramMoments,
     get stepCount() { return stepCount },
     denseState,
-    engramState,
-    baseEngramRows,
+    engramState: engram,
+    baseEngramRows: engram,
   }
 }
 

@@ -18,6 +18,14 @@ On Linux, Chrome may need its Vulkan WebGPU flags:
 google-chrome --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan
 ```
 
+## Tests
+
+```bash
+node --test tests/*.test.js
+```
+
+They need Node and no GPU or network. CI runs them on Node 24. They check the delta format, the order of the training windows, the weight layout, sign-in storage and the translations. `tests/fixtures/desktop.json` comes from the desktop client's own code, see `tests/make_fixtures.py`. The WebGPU kernels are not covered.
+
 ## How it works
 
 Live tasks train Crowd-v1.7. The v1.6 code is still there for v1.6 tasks.

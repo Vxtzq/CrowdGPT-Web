@@ -46,6 +46,14 @@ test('every text on the page and every literal t() text is translated', () => {
   for (const l of langs) assert.deepEqual([...new Set(used)].filter(k => !(k in DATA[l])), [], `missing in ${l}`)
 })
 
+test('every translated text is still used somewhere', () => {
+  const escape = s => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const scripts = fs.readdirSync(path.join(ROOT, 'static')).filter(f => f.endsWith('.js') && f !== 'i18n.js')
+  const code = [html, ...scripts.map(f => read(`static/${f}`))].join('\n')
+  const unused = Object.keys(DATA.fr).filter(k => !code.includes(k) && !code.includes(escape(k)))
+  assert.deepEqual(unused, [])
+})
+
 test('the page loads every script, all from one build', () => {
   const files = [...html.matchAll(/(?:src|href)="(static\/[^"?]+\.(?:js|css))(?:\?v=([^"]*))?"/g)]
   for (const [, f] of files) assert.ok(fs.existsSync(path.join(ROOT, f)), f)

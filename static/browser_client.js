@@ -257,8 +257,9 @@ class Coordinator {
       'X-Client-Engram-Codec': 'q4',
       'X-Client-Target-Lr': '1',
       'X-Client-Target-Warmup': '1',
-      // Crowd-v1.7 trains with the desktop client's rows, accumulation, warmup and clipping,
-      // so the server may pair this tab with an fp32 desktop pool after its fallback wait.
+      // Crowd-v1.7 trains with the desktop client's rows, accumulation, warmup and clipping. The
+      // coordinator still keeps this recipe in browser-only pools, as the weights and moments are
+      // packed bf16. Only 'desktop-v2', which this build does not send, may pair with a desktop.
       'X-Client-Train-Recipe': 'desktop',
       'X-Client-Compiled': '0',
       'X-Client-Model-Versions': 'v1.6,v1.7',

@@ -49,12 +49,13 @@ function f32ToF16Bits(value) {
     mant |= 0x00800000
     const shift = 14 - exp
     let half = mant >>> shift
-    if ((mant >>> (shift - 1)) & 1) half += 1
+    // Ties go to even, like numpy and torch.
+    if (((mant >>> (shift - 1)) & 1) && ((mant & ((1 << (shift - 1)) - 1)) || (half & 1))) half += 1
     return sign | half
   }
   if (exp >= 31) return sign | ((((x >>> 23) & 0xff) === 0xff && mant) ? 0x7e00 : 0x7c00)
   let half = (exp << 10) | (mant >>> 13)
-  if ((mant >>> 12) & 1) half += 1
+  if (((mant >>> 12) & 1) && ((mant & 0xfff) || (half & 1))) half += 1
   return (sign | half) & 0xffff
 }
 
@@ -326,6 +327,13 @@ function engramQ4RowBytes(dim) {
   return nBlocks * 2 + Math.ceil(dim / 2)
 }
 
+// torch.round sends ties to even, where Math.round sends them up.
+function roundHalfEven(x) {
+  const r = Math.round(x)
+  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r
+}
+
+// Works in fp32 like the desktop encoder (transfer/engram_delta.py), so both give the same bytes.
 function engramQ4EncodeRows(rows, nRows, dim) {
   const rowBytes = engramQ4RowBytes(dim)
   const nBlocks = Math.ceil(dim / ENGRAM_Q4_BLOCK)
@@ -344,11 +352,11 @@ function engramQ4EncodeRows(rows, nRows, dim) {
       }
       const scaleBits = f32ToF16Bits(Math.min(65504, maxAbs / ENGRAM_Q4_LEVELS))
       const scale = f16BitsToF32(scaleBits)
-      const inv = scale > 0 ? 1 / scale : 0
+      const inv = scale > 0 ? Math.fround(1 / scale) : 0
       dv.setUint16(dst + b * 2, scaleBits, true)
       const packedStart = dst + nBlocks * 2
       for (let c = start; c < end; c++) {
-        const q = Math.max(-ENGRAM_Q4_LEVELS, Math.min(ENGRAM_Q4_LEVELS, Math.round(rows[src + c] * inv)))
+        const q = Math.max(-ENGRAM_Q4_LEVELS, Math.min(ENGRAM_Q4_LEVELS, roundHalfEven(Math.fround(rows[src + c] * inv))))
         const u = q + 8
         const byteIdx = packedStart + (c >> 1)
         if ((c & 1) === 0) out[byteIdx] |= u

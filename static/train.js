@@ -1029,16 +1029,21 @@ async function startPrepare() {
     let pairNotice = false
     const md = await client.pollTask({
       signal: ctrl.signal,
-      onWait({ fill, size, message }) {
+      onWait({ fill, size, message, down, status }) {
         setDataState('Matching')
-        const label = fill && size ? t('Pool {fill}/{size}', { fill, size }) : (message || t('Waiting'))
+        const label = fill && size
+          ? t('Pool {fill}/{size}', { fill, size })
+          : down
+            ? (status ? t('Coordinator busy (HTTP {status})', { status }) : t('Coordinator not reachable'))
+            : (message || t('Waiting'))
         $('#data-pool').textContent = label
         if (startBtn) startBtn.textContent = fill && size ? t('Waiting {fill}/{size}…', { fill, size }) : t('Waiting…')
-        // Another tab can join at once. After the coordinator's fallback wait (90 s by default)
-        // a desktop client training in fp32 can join too, since the tab trains the same way.
+        // Only another browser tab can join. The coordinator keeps the 'desktop' recipe this tab
+        // sends away from desktop pools. Only 'desktop-v2' may pair with one, and only when the
+        // operator turns that fallback on.
         if (fill && size && !pairNotice) {
           pairNotice = true
-          log(t('Waiting for a partner. That can be another browser tab, or a desktop GPU after about 90 seconds. Press Reset to stop waiting.'))
+          log(t('Waiting for a partner. Only another browser tab can join this pool. Press Reset to stop waiting.'))
         }
         if (!client.token && !waitNotice) {
           waitNotice = true

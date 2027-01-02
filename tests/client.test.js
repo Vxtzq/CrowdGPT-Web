@@ -105,3 +105,40 @@ test('cached weights are used only when size and hash match the task', () => {
   assert.equal(cachedWeightsOk(res, { size: 5, sha256: 'cd' }), false)
   assert.equal(cachedWeightsOk(new Response(''), { size: 0, sha256: null }), false)
 })
+
+// A fake coordinator for the chunked upload. chunkStatus says what each upload's chunk gets.
+function fakeUploads(chunkStatus) {
+  const calls = []
+  let n = 0
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url)
+    calls.push(u.pathname)
+    if (u.pathname === '/fl/submit/init') return Response.json({ uploadId: `u${++n}` })
+    if (u.pathname === '/fl/submit/chunk') return new Response('{}', { status: chunkStatus(u.searchParams.get('uploadId')) })
+    if (u.pathname === '/fl/submit/finalize') return Response.json({ ok: true, body: JSON.parse(init.body) })
+    throw new Error(`unexpected ${url}`)
+  }
+  return calls
+}
+
+test('a chunked upload the coordinator forgot starts again, like on the desktop', async () => {
+  const realFetch = globalThis.fetch
+  try {
+    const calls = fakeUploads(id => id === 'u3' ? 200 : 404)
+    const phases = []
+    const c = new C.Coordinator({ server: 'https://a.example', token: null, deviceId: 'd' })
+    const res = await c._submitChunkedDelta(new Uint8Array(10), { taskId: 't' }, { onProgress: p => phases.push(p.phase) })
+    assert.equal(res.body.uploadId, 'u3')
+    assert.equal(calls.filter(p => p === '/fl/submit/init').length, 3)
+    assert.equal(phases.filter(p => p === 'restart').length, 2)
+
+    fakeUploads(() => 404)
+    await assert.rejects(c._submitChunkedDelta(new Uint8Array(10), { taskId: 't' }), e => e.status === 404)
+
+    const closed = fakeUploads(() => 409)
+    await assert.rejects(c._submitChunkedDelta(new Uint8Array(10), { taskId: 't' }), e => e.status === 409)
+    assert.equal(closed.filter(p => p === '/fl/submit/init').length, 1)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

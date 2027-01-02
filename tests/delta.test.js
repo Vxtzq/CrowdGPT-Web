@@ -21,6 +21,25 @@ test('bf16 rounds to the nearest value and ties go to even', () => {
   assert.ok(Number.isNaN(bf16ToF32(D.f32ToBf16Bits(NaN))))
 })
 
+test('f16 rounds to the nearest value and ties go to even, like numpy', () => {
+  const f32 = bits => new Float32Array(new Uint32Array([bits]).buffer)[0]
+  assert.equal(D.f32ToF16Bits(f32(0x3f801000)), 0x3c00)
+  assert.equal(D.f32ToF16Bits(f32(0x3f803000)), 0x3c02)
+  assert.equal(D.f32ToF16Bits(f32(0x3f801001)), 0x3c01)
+  // Subnormal f16, 2^-25 is half of the smallest one and 3 * 2^-25 sits between 1 and 2 of them.
+  assert.equal(D.f32ToF16Bits(2 ** -25), 0x0000)
+  assert.equal(D.f32ToF16Bits(3 * 2 ** -25), 0x0002)
+  assert.equal(D.f32ToF16Bits(-(3 * 2 ** -25)), 0x8002)
+})
+
+test('q4 Engram levels send ties to even, like torch.round', () => {
+  // The block's max 7 gives scale 1, so every value is its own level.
+  const rows = Float32Array.from([7, 2.5, -1.5, 0.5, -2.5, 1.5])
+  const q = D.engramQ4EncodeRows(rows, 1, rows.length)
+  const levels = [...q.subarray(2)].flatMap(b => [(b & 15) - 8, (b >> 4) - 8])
+  assert.deepEqual(levels, [7, 2, -2, 0, -2, 2])
+})
+
 test('every finite f16 value survives a round trip', () => {
   for (let bits = 0; bits < 65536; bits++) {
     if ((bits & 0x7c00) === 0x7c00) continue

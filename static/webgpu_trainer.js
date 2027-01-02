@@ -373,6 +373,12 @@ function createTrainer({ gpu, weights, dataset, meta, client, opts = {} }) {
             })
             return
           }
+          if (p?.phase === 'restart') {
+            ui()?.update({
+              log: tr('The coordinator no longer knows this upload. Starting it again ({n}/{max}).', { n: p.restarts, max: p.maxRestarts }),
+            })
+            return
+          }
           const phase = p?.phase || 'upload'
           const total = Number(p?.total || 0)
           const rawPct = total > 0 ? Math.round(100 * Number(p?.loaded || 0) / total) : 0

@@ -18,6 +18,9 @@ const BUSY = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524])
 // every poll, so only the proxy errors are polled again.
 const STATUS_BUSY = new Set([...BUSY].filter(s => ![429, 500, 503].includes(s)))
 const backoffMs = n => Math.min(60, 5 * 2 ** n) * 1000
+// A 404 on a chunk means the coordinator forgot the upload, after a restart or an idle timeout.
+// Like the desktop, the browser then starts the upload again, at most this many times.
+const MAX_UPLOAD_RESTARTS = 3
 
 const withTimeout = (signal, ms) => {
   if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') return signal
@@ -354,6 +357,7 @@ class Coordinator {
   async _submitChunkedDelta(bytes, meta = {}, opts = {}) {
     const checksum = await this._sha256Hex(bytes)
     let chunkSize = 32 * 1024 * 1024
+    let restarts = 0
     for (;;) {
       const chunks = Math.max(1, Math.ceil(bytes.byteLength / chunkSize))
       opts.onProgress?.({ phase: 'init', loaded: 0, total: bytes.byteLength, chunks, index: 0 })
@@ -374,6 +378,7 @@ class Coordinator {
       const uploadId = init.uploadId
       if (!uploadId) throw new CoordinatorError('Coordinator returned no uploadId.')
       let shrink = false
+      let forgotten = false
       for (let idx = 0; idx < chunks; idx++) {
         const start = idx * chunkSize
         const end = Math.min(bytes.byteLength, start + chunkSize)
@@ -405,14 +410,16 @@ class Coordinator {
           const failed = async () => rr
             ? new CoordinatorError(`Chunk ${idx + 1}/${chunks} failed (HTTP ${rr.status}).`, rr.status, await errorDetail(rr))
             : new CoordinatorError(`Cannot reach ${this.server}: ${err?.message || err}`)
-          // 404 and 409 mean the coordinator dropped or closed this upload, so another try cannot help.
+          // 404 means the coordinator forgot this upload, so only a new one can help. 409 means it
+          // closed the upload, and another try cannot help.
+          if (rr?.status === 404 && restarts < MAX_UPLOAD_RESTARTS) { forgotten = true; break }
           if (rr && !BUSY.has(rr.status) && rr.status !== 408) throw await failed()
           const wait = rr?.status === 429 ? 30000 : Math.min(30000, 1000 * 2 ** attempt)
           if (Date.now() + wait > chunkDeadline) throw await failed()
           opts.onProgress?.({ phase: 'retry', status: rr ? rr.status : 0, waitS: wait / 1000 })
           await sleep(wait)
         }
-        if (shrink) break
+        if (shrink || forgotten) break
         opts.onProgress?.({
           phase: 'upload', loaded: Math.min(bytes.byteLength, end),
           total: bytes.byteLength, chunks, index: idx + 1,
@@ -420,6 +427,11 @@ class Coordinator {
       }
       if (shrink) {
         chunkSize = Math.max(8 * 1024 * 1024, Math.floor(chunkSize / 2))
+        continue
+      }
+      if (forgotten) {
+        restarts++
+        opts.onProgress?.({ phase: 'restart', restarts, maxRestarts: MAX_UPLOAD_RESTARTS })
         continue
       }
       opts.onProgress?.({ phase: 'finalize', loaded: bytes.byteLength, total: bytes.byteLength, chunks, index: chunks })

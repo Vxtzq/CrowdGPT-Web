@@ -580,7 +580,8 @@ class Coordinator {
       }
       // A dropped connection or a busy coordinator is not the end of the wait, so try again later.
       if (!r || BUSY.has(r.status)) {
-        opts.onWait?.({ fill: 0, size: 0, message: r ? `Coordinator busy (HTTP ${r.status})` : 'Coordinator not reachable' })
+        // status 0 means no answer at all. The page shows it in the user's language.
+        opts.onWait?.({ fill: 0, size: 0, down: true, status: r ? r.status : 0 })
         await sleep(backoffMs(down++), signal)
         continue
       }

@@ -38,7 +38,7 @@ Live tasks train Crowd-v1.7. The v1.6 code is still there for v1.6 tasks.
 - `static/webgpu_model.js` holds the v1.6 and v1.7 configs, the flat bf16 safetensors layout and the weight streaming.
 - `static/webgpu_v17.js` and `static/webgpu_v17_backward.js` are the Crowd-v1.7 forward and backward passes.
 - `static/webgpu_forward.js` and `webgpu_backward.js` hand v1.7 models to those two files. Their own forward and backward are the v1.6 path (legacy).
-- `static/webgpu_optimizer.js` is AdamW with fp32 moments and sparse Engram rows.
+- `static/webgpu_optimizer.js` is AdamW with packed bf16 weights and dense moments, and sparse Engram rows with fp32 moments.
 - `static/webgpu_trainer.js` runs the training loop. On v1.7 it uses the task's batch size, accumulation and warmup the way the desktop client does.
 - `static/webgpu_delta.js` builds the sparse delta bundle (SPK1, or SPK3 when a v1.7 task asks for it).
 - `static/webgpu_tokenizer.js` decodes token ids so the page can show predictions.

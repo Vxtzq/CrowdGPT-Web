@@ -1,4 +1,4 @@
-/* AdamW for the browser trainer: fp32 moments, packed bf16 weights, sparse engram rows. */
+/* AdamW for the browser trainer: packed bf16 weights and dense moments, sparse engram rows with fp32 moments. */
 {
 // Engram Adam state, kept the way the desktop keeps it (training/engram_adam.py). A row gets a slot
 // the first time it is touched, and its m, v and starting value sit in a few big blocks instead of
